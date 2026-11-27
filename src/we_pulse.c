@@ -7,6 +7,7 @@
 
 #include "we_audio.h"
 #include "we_pulse.h"
+#include "we_pulse_policy.h"
 
 #ifdef XW_HAVE_PULSE
 #include <pulse/pulseaudio.h>
@@ -25,7 +26,8 @@ typedef struct {
   pa_mainloop *ml;
   pa_context *ctx;
   pa_stream *st;
-  char monitor[256];
+  char sink[256];      /* default sink the capture was opened for */
+  char monitor[256];   /* its monitor source */
   int reconnect;
   /* 1.0 unless the sink's monitor applies the sink volume
    * (monitor.channel-volumes=true), in which case this undoes it so the
@@ -60,7 +62,18 @@ static void stream_read_cb(pa_stream *st, size_t nbytes, void *ud) {
   PulseState *s = (PulseState *)ud;
   const void *data;
   size_t n = nbytes;
-  if (pa_stream_peek(st, &data, &n) < 0 || !data || n == 0)
+  if (pa_stream_peek(st, &data, &n) < 0)
+    return;
+  if (!data) {
+    /* data == NULL with n > 0 is a hole: the samples before and after it
+     * are not contiguous, so drop it and start a fresh FFT block. */
+    if (n > 0) {
+      pa_stream_drop(st);
+      s->fill = 0;
+    }
+    return;
+  }
+  if (n == 0)
     return;
   size_t frames = n / (sizeof(float) * 2);
   const float *f = (const float *)data;
@@ -84,12 +97,45 @@ static void stream_read_cb(pa_stream *st, size_t nbytes, void *ud) {
   pa_stream_drop(st);
 }
 
+static XWWePulseEvent pulse_event(unsigned facility) {
+  switch (facility) {
+  case PA_SUBSCRIPTION_EVENT_SINK:
+    return XW_WE_PULSE_EVENT_SINK;
+  case PA_SUBSCRIPTION_EVENT_SOURCE:
+    return XW_WE_PULSE_EVENT_SOURCE;
+  case PA_SUBSCRIPTION_EVENT_SERVER:
+    return XW_WE_PULSE_EVENT_SERVER;
+  default:
+    return XW_WE_PULSE_EVENT_OTHER;
+  }
+}
+
+static XWWePulseEventType pulse_event_type(unsigned type) {
+  switch (type) {
+  case PA_SUBSCRIPTION_EVENT_NEW:
+    return XW_WE_PULSE_ADD;
+  case PA_SUBSCRIPTION_EVENT_REMOVE:
+    return XW_WE_PULSE_REMOVE;
+  default:
+    return XW_WE_PULSE_CHANGE;
+  }
+}
+
+static int pulse_stream_alive(PulseState *s) {
+  return s->st && PA_STREAM_IS_GOOD(pa_stream_get_state(s->st));
+}
+
 static void sub_cb(pa_context *c, pa_subscription_event_type_t t,
                    uint32_t idx, void *ud) {
   PulseState *s = (PulseState *)ud;
+  unsigned facility = t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
+  unsigned type = t & PA_SUBSCRIPTION_EVENT_TYPE_MASK;
   (void)c;
   (void)idx;
-  unsigned facility = t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
+  if (xw_we_pulse_event_ignored(pulse_event(facility),
+                                pulse_event_type(type),
+                                pulse_stream_alive(s)))
+    return;
   if (facility == PA_SUBSCRIPTION_EVENT_SINK ||
       facility == PA_SUBSCRIPTION_EVENT_SOURCE ||
       facility == PA_SUBSCRIPTION_EVENT_SERVER)
@@ -138,9 +184,35 @@ static int wait_stream_ready(pa_stream *st, PulseState *s) {
   return -1;
 }
 
+typedef struct {
+  char name[256];
+} DefaultSink;
+
+static void default_sink_cb(pa_context *c, const pa_server_info *i, void *ud) {
+  DefaultSink *d = (DefaultSink *)ud;
+  (void)c;
+  if (i && i->default_sink_name)
+    snprintf(d->name, sizeof(d->name), "%s", i->default_sink_name);
+}
+
+/* 1 when the live stream still records the monitor of the default sink it
+ * was opened for. A server lookup failure keeps the stream: churning it on
+ * a transient error would blank the page's spectrum for no reason. */
+static int capture_still_current(PulseState *s) {
+  DefaultSink now;
+  if (!pulse_stream_alive(s))
+    return 0;
+  memset(&now, 0, sizeof(now));
+  if (wait_op(pa_context_get_server_info(s->ctx, default_sink_cb, &now), s) != 0)
+    return 1;
+  return xw_we_pulse_capture_current(1, pa_stream_get_device_name(s->st),
+                                     s->monitor, now.name, s->sink);
+}
+
 static void *pulse_thread(void *ud) {
   PulseState *s = (PulseState *)ud;
   while (!s->stop) {
+    int backoff = 1;
     s->ml = pa_mainloop_new();
     if (!s->ml)
       break;
@@ -168,11 +240,13 @@ static void *pulse_thread(void *ud) {
       goto retry;
     if (!s->monitor[0])
       goto retry;
-    /* monitor[] currently holds the default sink name; resolve its monitor source */
-    char sink[256];
-    snprintf(sink, sizeof(sink), "%s", s->monitor);
+    /* monitor[] currently holds the default sink name; keep it so later
+     * events can tell an unrelated sink from a default-sink move, then
+     * resolve its monitor source. */
+    snprintf(s->sink, sizeof(s->sink), "%s", s->monitor);
     s->monitor[0] = '\0';
-    if (wait_op(pa_context_get_sink_info_by_name(s->ctx, sink, sink_info_cb, s), s) != 0)
+    s->gain = 1.0f;
+    if (wait_op(pa_context_get_sink_info_by_name(s->ctx, s->sink, sink_info_cb, s), s) != 0)
       goto retry;
     if (!s->monitor[0])
       goto retry;
@@ -186,6 +260,7 @@ static void *pulse_thread(void *ud) {
     if (!s->st)
       goto retry;
     pa_stream_set_read_callback(s->st, stream_read_cb, s);
+    s->fill = 0;
     if (pa_stream_connect_record(s->st, s->monitor, &attr,
                                  PA_STREAM_ADJUST_LATENCY) < 0) {
       pa_stream_unref(s->st);
@@ -199,7 +274,14 @@ static void *pulse_thread(void *ud) {
       goto retry;
     }
     s->reconnect = 0;
-    while (!s->stop && !s->reconnect) {
+    while (!s->stop) {
+      if (s->reconnect) {
+        s->reconnect = 0;
+        if (capture_still_current(s))
+          continue;
+        backoff = 0; /* a deliberate retake needs no crash-loop pause */
+        break;
+      }
       pa_mainloop_iterate(s->ml, 1, NULL);
       pa_stream_state_t t = pa_stream_get_state(s->st);
       pa_context_state_t c = pa_context_get_state(s->ctx);
@@ -221,8 +303,9 @@ static void *pulse_thread(void *ud) {
       pa_mainloop_free(s->ml);
       s->ml = NULL;
     }
-    for (int i = 0; i < 10 && !s->stop; i++)
-      usleep(100000);
+    if (backoff)
+      for (int i = 0; i < 10 && !s->stop; i++)
+        usleep(100000);
   }
   return NULL;
 }
