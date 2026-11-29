@@ -110,6 +110,43 @@ static void test_context_menu_blocked(void) {
   xw_x11_destroy_window(win);
 }
 
+/* A stale composited frame used to flash back on the 2.54 Skia compositor, so
+ * the backend pins the legacy compositor for that series (see the comment on
+ * xw_web_pin_compositor_env). Before the pin the variable is absent and this
+ * test fails. */
+static void test_web_compositor_env_pinned(void) {
+  TEST_BEGIN("web backend avoids the 2.54 Skia compositor stale-frame bug");
+
+  unsetenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
+  xw_web_pin_compositor_env(2, 54);
+  const char *v = getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
+  TEST_CHECK(v != NULL && strcmp(v, "0") == 0);
+
+  /* other series keep the default compositor */
+  unsetenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
+  xw_web_pin_compositor_env(2, 56);
+  TEST_CHECK(getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION") == NULL);
+  xw_web_pin_compositor_env(2, 52);
+  TEST_CHECK(getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION") == NULL);
+
+  /* an explicit choice wins, including opting back into Skia */
+  unsetenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
+  setenv("WEBKIT_USE_SKIA_FOR_COMPOSITION", "1", 1);
+  xw_web_pin_compositor_env(2, 54);
+  v = getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
+  TEST_CHECK(v != NULL && strcmp(v, "1") == 0);
+
+  /* an empty value is unset, like the other env pins */
+  setenv("WEBKIT_USE_SKIA_FOR_COMPOSITION", "", 1);
+  xw_web_pin_compositor_env(2, 54);
+  v = getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
+  TEST_CHECK(v != NULL && strcmp(v, "0") == 0);
+
+  /* leave the daemon-style value for the tests that follow */
+  unsetenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
+  xw_web_pin_compositor_env(2, 54);
+}
+
 /* Legacy playbin's on-disk buffering (downloadbuffer) deadlocks on
  * video-only webm: the whole file downloads before playback starts, then
  * GStreamer reports 3% buffered forever, WebKit pauses "for buffering" and
@@ -2028,6 +2065,7 @@ static void test_we_dir_fetchall_before_load(void) {
 
 int main(void) {
   TEST_SUITE("web backend (Xvfb)");
+  test_web_compositor_env_pinned();
   test_web_gst_playbin3_pinned();
   test_web_paints();
   test_web_unity_wasm_headers();

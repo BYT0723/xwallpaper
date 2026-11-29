@@ -25,6 +25,14 @@ void xw_web_media_push(const XWMediaInfo *snap);
 void xw_web_media_tick(void);
 int xw_web_media_eval_count(void);
 
+/* Pin WEBKIT_USE_SKIA_FOR_COMPOSITION=0 on the WebKitGTK 2.54 series, whose
+ * new Skia compositor can keep re-presenting a stale frame: a canvas/theme
+ * frame from before the last change flashes back and stays until the page is
+ * reloaded. The pre-2.54 compositor has no such bug. An explicit environment
+ * value always wins. Exposed for tests: pass the version instead of reading
+ * the linked one. */
+void xw_web_pin_compositor_env(int major, int minor);
+
 /* Test hook: drop the per-wallpaper property override cache. */
 void xw_web_cache_clear_for_tests(void);
 

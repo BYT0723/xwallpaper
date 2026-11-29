@@ -185,6 +185,32 @@ void xw_web_we_tick(void) {
 /* gtk_init runs at first web backend init (process-wide, idempotent) */
 static int gtk_initialized = 0;
 
+/* WEBKIT_USE_SKIA_FOR_COMPOSITION=0 for the 2.54 series only.
+ *
+ * 2.54 replaced the TextureMapper web-process compositor with a Skia one and
+ * made it damage-aware. Since then a composited layer can be presented from a
+ * frame older than the last committed one: a stale frame (the canvas state
+ * before a colour transition, a dialog scrim at its start value) flashes back
+ * and, for an always-animating full-screen canvas, keeps alternating with the
+ * live frame at half the refresh rate until the page reloads. Upstream reports
+ * bugs.webkit.org 326841 and 327524 (regression 2.52.6 -> 2.54.1); the fix is
+ * on WebKit main but was not backported to 2.54.x. The legacy compositor is
+ * unaffected and at 2560x1440 costs the same CPU overall (UI process +7
+ * points, web process -8), so prefer it until the fix reaches the release
+ * branch. An explicit value wins: users can opt back in, and packagers that
+ * backport the fix can set it. */
+void xw_web_pin_compositor_env(int major, int minor) {
+  const char *cur = getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
+  if (cur && cur[0])
+    return;
+  if (major == 2 && minor == 54) {
+    g_setenv("WEBKIT_USE_SKIA_FOR_COMPOSITION", "0", TRUE);
+    fprintf(stderr, "xwallpaperd: WebKitGTK 2.%d stale-frame regression, "
+                    "using the legacy compositor "
+                    "(WEBKIT_USE_SKIA_FOR_COMPOSITION=0)\n", minor);
+  }
+}
+
 /* gtk_init_check() runs setlocale(LC_ALL, "") even when it fails, dropping the
  * process into the environment's numeric locale: mpv_create() then returns NULL
  * for anything but "C"/"C.UTF-8" (no video wallpaper) and the daemon's own
@@ -192,6 +218,10 @@ static int gtk_initialized = 0;
 static int web_gtk_ensure(XWError *err) {
   if (gtk_initialized)
     return 0;
+  /* before gtk_init_check: the compositor backend is picked from the
+   * environment when the web process (and GTK's own setup) initializes */
+  xw_web_pin_compositor_env(webkit_get_major_version(),
+                            webkit_get_minor_version());
   int ok = gtk_init_check(NULL, NULL);
   setlocale(LC_NUMERIC, "C");
   if (!ok) {
