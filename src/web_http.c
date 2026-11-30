@@ -3,6 +3,9 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <pthread.h>
 
@@ -186,22 +189,42 @@ static gboolean http_write(GOutputStream *os, const void *buf, size_t n) {
   return g_output_stream_write_all(os, buf, n, &wrote, NULL, NULL);
 }
 
-static void http_send_file(GOutputStream *os, int head_only,
-                           const char *full, long long lo, long long hi,
-                           int partial, int keep_alive) {
-  FILE *f = fopen(full, "rb");
-  char hdr[512];
-  struct stat st;
-  long long size, len;
-  int n;
-  if (!f)
-    return;
-  if (stat(full, &st) != 0) {
-    fclose(f);
-    return;
+/* Open the already-canonicalized path once and verify, through the fd, that
+ * this is still the file we checked. A local writer could otherwise swap a
+ * component for a symlink between realpath() and open() (or between stat()
+ * and fopen() in the old code) and make the server read outside the mount.
+ * Returns the fd, -1 when missing/not-a-regular-file, -2 when the check
+ * failed (symlink or the opened path no longer matches). */
+static int http_open_checked(const char *path, struct stat *st) {
+  char proc[64], got[8192];
+  ssize_t n;
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0)
+    return errno == ELOOP ? -2 : -1;
+  if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode)) {
+    close(fd);
+    return -1;
   }
-  size = (long long)st.st_size;
-  len = hi - lo + 1;
+  snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+  n = readlink(proc, got, sizeof(got) - 1);
+  if (n <= 0 || (size_t)n >= sizeof(got) - 1) {
+    close(fd);
+    return -1;
+  }
+  got[n] = '\0';
+  if (strcmp(got, path) != 0) {
+    close(fd);
+    return -2;
+  }
+  return fd;
+}
+
+static void http_send_fd(GOutputStream *os, int head_only, int fd,
+                         const char *name, long long size, long long lo,
+                         long long hi, int partial, int keep_alive) {
+  char hdr[512];
+  long long len = hi - lo + 1;
+  int n;
   if (partial)
     n = snprintf(hdr, sizeof(hdr),
                  "HTTP/1.1 206 Partial Content\r\n"
@@ -210,7 +233,7 @@ static void http_send_file(GOutputStream *os, int head_only,
                  "Content-Range: bytes %lld-%lld/%lld\r\n"
                  "Accept-Ranges: bytes\r\n"
                  "Connection: %s\r\n\r\n",
-                 xw_web_http_mime(full), len, lo, hi, size,
+                 xw_web_http_mime(name), len, lo, hi, size,
                  keep_alive ? "keep-alive" : "close");
   else
     n = snprintf(hdr, sizeof(hdr),
@@ -219,27 +242,25 @@ static void http_send_file(GOutputStream *os, int head_only,
                  "Content-Length: %lld\r\n"
                  "Accept-Ranges: bytes\r\n"
                  "Connection: %s\r\n\r\n",
-                 xw_web_http_mime(full), len,
+                 xw_web_http_mime(name), len,
                  keep_alive ? "keep-alive" : "close");
   if (!http_write(os, hdr, (size_t)n))
-    goto body_done;
-  if (!head_only && fseek(f, lo, SEEK_SET) == 0) {
+    return;
+  if (!head_only && lseek(fd, (off_t)lo, SEEK_SET) != (off_t)-1) {
     char buf[65536];
     while (len > 0) {
       size_t want =
           len > (long long)sizeof(buf) ? sizeof(buf) : (size_t)len;
-      size_t nr = fread(buf, 1, want, f);
-      if (nr == 0)
+      ssize_t nr = read(fd, buf, want);
+      if (nr <= 0)
         break;
       /* The client went away (seek-abort, navigation): stop at once
        * instead of pushing the rest of the file into a dead socket. */
-      if (!http_write(os, buf, nr))
+      if (!http_write(os, buf, (size_t)nr))
         break;
       len -= (long long)nr;
     }
   }
-body_done:
-  fclose(f);
 }
 
 static void http_send_status(GOutputStream *os, int code, const char *phrase,
@@ -257,27 +278,32 @@ static void http_send_status(GOutputStream *os, int code, const char *phrase,
 
 int xw_web_http_alias(XWWebHttp *h, const char *abs_path) {
   struct stat st;
+  char *canon;
   int i, id = -1;
   if (!h || !abs_path || abs_path[0] != '/')
     return -1;
-  if (stat(abs_path, &st) != 0 || !S_ISREG(st.st_mode))
+  canon = realpath(abs_path, NULL);
+  if (!canon)
     return -1;
+  if (stat(canon, &st) != 0 || !S_ISREG(st.st_mode)) {
+    free(canon);
+    return -1;
+  }
   pthread_mutex_lock(&h->lock);
   for (i = 0; i < h->n_alias; i++) {
-    if (strcmp(h->aliases[i], abs_path) == 0) {
+    if (strcmp(h->aliases[i], canon) == 0) {
       id = i;
       break;
     }
   }
   if (id < 0 && h->n_alias < XW_HTTP_ALIAS_MAX) {
-    char *copy = strdup(abs_path);
-    if (copy) {
-      id = h->n_alias;
-      h->aliases[id] = copy;
-      h->n_alias++;
-    }
+    id = h->n_alias;
+    h->aliases[id] = canon;
+    h->n_alias++;
+    canon = NULL;
   }
   pthread_mutex_unlock(&h->lock);
+  free(canon);
   return id;
 }
 
@@ -572,33 +598,49 @@ static void http_serve(XWWebHttp *h, GSocketConnection *conn) {
             }
             inside = strncmp(rp, root, rl) == 0 &&
                      (rp[rl] == '/' || rp[rl] == '\0');
-            free(rp);
             if (!inside) {
+              free(rp);
               http_send_status(os, 403, "Forbidden", NULL, keep_alive);
               if (!keep_alive)
                 goto done;
               goto next;
             }
+            /* Keep the canonical path: http_open_checked() compares the
+             * opened fd back against it. */
+            if (snprintf(full, sizeof(full), "%s", rp) >= (int)sizeof(full)) {
+              free(rp);
+              http_send_status(os, 404, "Not Found", NULL, keep_alive);
+              if (!keep_alive)
+                goto done;
+              goto next;
+            }
+            free(rp);
           }
         }
       }
-      if (stat(serve, &st) != 0 || !S_ISREG(st.st_mode)) {
-        http_send_status(os, 404, "Not Found", NULL, keep_alive);
-        if (!keep_alive)
-          goto done;
-        goto next;
-      }
-      size = (long long)st.st_size;
-      if (val && xw_web_http_parse_range(val, size, &a, &b) == 0)
-        partial = 1;
-      else {
-        a = 0;
-        b = size - 1;
-      }
-      if (size == 0) {
-        http_send_file(os, head_only, serve, 0, -1, 0, keep_alive);
-      } else {
-        http_send_file(os, head_only, serve, a, b, partial, keep_alive);
+      {
+        int sfd = http_open_checked(serve, &st);
+        if (sfd < 0) {
+          http_send_status(os, sfd == -2 ? 403 : 404,
+                           sfd == -2 ? "Forbidden" : "Not Found", NULL,
+                           keep_alive);
+          if (!keep_alive)
+            goto done;
+          goto next;
+        }
+        size = (long long)st.st_size;
+        if (val && xw_web_http_parse_range(val, size, &a, &b) == 0)
+          partial = 1;
+        else {
+          a = 0;
+          b = size - 1;
+        }
+        if (size == 0)
+          http_send_fd(os, head_only, sfd, serve, 0, 0, -1, 0, keep_alive);
+        else
+          http_send_fd(os, head_only, sfd, serve, size, a, b, partial,
+                       keep_alive);
+        close(sfd);
       }
       if (!keep_alive)
         goto done;
@@ -631,10 +673,17 @@ static gpointer http_worker(gpointer ud) {
 static gboolean http_incoming(GSocketService *svc, GSocketConnection *conn,
                               GObject *src, gpointer ud) {
   XWWebHttp *h = (XWWebHttp *)ud;
-  XWConnTask *t = malloc(sizeof(*t));
+  XWConnTask *t;
   GThread *th;
   (void)svc;
   (void)src;
+  /* Incoming runs on the server thread only, so check+inc is serialized;
+   * workers only decrement. Excess peers are closed without a worker. */
+  if (g_atomic_int_get(&h->active) >= XW_HTTP_MAX_CONN) {
+    g_socket_close(g_socket_connection_get_socket(conn), NULL);
+    return TRUE;
+  }
+  t = malloc(sizeof(*t));
   if (!t)
     return TRUE;
   t->h = h;

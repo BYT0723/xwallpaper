@@ -981,6 +981,11 @@ static void web_translate_props(WebCtx *ctx, const XWWebProp *in, int n,
     out[i] = in[i];
     if (strcmp(in[i].type, "file") != 0 || port <= 0)
       continue;
+    /* project.json is untrusted workshop content: an absolute/file://
+     * default is never aliased. Only --set-property overrides (translated
+     * in a separate call) may expose a file outside the wallpaper root. */
+    if (in == ctx->props && xw_web_props_value_external(in[i].value))
+      continue;
     if (web_file_path(in[i].value, path, sizeof(path)) != 0)
       continue;
     id = xw_web_http_alias(ctx->http, path);
@@ -1268,13 +1273,13 @@ static const XWWebProp *web_prop_effective(WebCtx *ctx, const char *name) {
 }
 
 /* Directory property values are file:// URIs, absolute paths, or paths
- * relative to the wallpaper root. Only these three sources are trusted; the
- * page never supplies a path, only the property name. */
-static int web_dir_value_path(WebCtx *ctx, const char *value, char *out,
-                              size_t n) {
+ * relative to the wallpaper root. A project.json default is untrusted
+ * workshop content: it may only name a directory under the wallpaper root.
+ * An explicit --set-property override may point anywhere. The page never
+ * supplies a path, only the property name. */
+static int web_dir_value_path(WebCtx *ctx, const char *value,
+                              int allow_external, char *out, size_t n) {
   char tmp[2048];
-  struct stat st;
-  char *rp;
   if (!ctx || !value || !value[0] || !out || n == 0)
     return -1;
   if (strncmp(value, "file://", 7) == 0) {
@@ -1283,26 +1288,11 @@ static int web_dir_value_path(WebCtx *ctx, const char *value, char *out,
       return -1;
     snprintf(tmp, sizeof(tmp), "%s", p);
     g_free(p);
-  } else if (value[0] == '/') {
-    snprintf(tmp, sizeof(tmp), "%s", value);
-  } else {
-    if (!ctx->root_dir[0])
-      return -1;
-    snprintf(tmp, sizeof(tmp), "%s/%s", ctx->root_dir, value);
+    return xw_web_dir_value_resolve(ctx->root_dir, tmp, allow_external, out,
+                                    n);
   }
-  rp = realpath(tmp, NULL);
-  if (!rp)
-    return -1;
-  if (stat(rp, &st) != 0 || !S_ISDIR(st.st_mode)) {
-    free(rp);
-    return -1;
-  }
-  if (snprintf(out, n, "%s", rp) >= (int)n) {
-    free(rp);
-    return -1;
-  }
-  free(rp);
-  return 0;
+  return xw_web_dir_value_resolve(ctx->root_dir, value, allow_external, out,
+                                  n);
 }
 
 static void web_dir_state_free(WebCtx *ctx) {
@@ -1380,13 +1370,20 @@ static int web_dir_url(WebCtx *ctx, int mid, const char *dir, const char *path,
 static int web_dir_collect(WebCtx *ctx, const XWWebProp *base,
                            const XWWebProp *val, char *dir, size_t dn,
                            int *mid, char ***files) {
-  int n;
+  int n, explicit;
   *files = NULL;
   *mid = -1;
   if (!ctx || !base || !val || !ctx->http)
     return 0;
-  if (web_dir_value_path(ctx, val->value, dir, dn) != 0)
+  explicit = web_find_prop(ctx->over, ctx->n_over, base->name) != NULL;
+  if (web_dir_value_path(ctx, val->value, explicit, dir, dn) != 0) {
+    if (!explicit && xw_web_props_value_external(val->value))
+      fprintf(stderr,
+              "xwallpaperd: %s: ignoring external path from project.json; "
+              "set it explicitly with --set-property to allow\n",
+              base->name);
     return 0;
+  }
   *mid = xw_web_http_mount_dir(ctx->http, dir);
   if (*mid < 0)
     return 0;

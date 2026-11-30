@@ -175,6 +175,50 @@ static void test_resolve_file_rejected(void) {
   TEST_CHECK_EQ_INT(xw_web_resolve(NULL, root, sizeof(root), entry, sizeof(entry)), -1);
 }
 
+static void test_value_resolve(void) {
+  char tmpl[] = "/tmp/xw-dirval-XXXXXX";
+  char root[1024], sub[1100], outside[1100], out[2048], rel[1100];
+  char *rp;
+  TEST_BEGIN("property paths: defaults stay inside root, explicit picks may leave it");
+  TEST_CHECK(mkdtemp(tmpl) != NULL);
+  rp = realpath(tmpl, NULL);
+  TEST_CHECK(rp != NULL);
+  if (!rp)
+    return;
+  snprintf(root, sizeof(root), "%s", rp);
+  free(rp);
+  snprintf(sub, sizeof(sub), "%s/sub", root);
+  snprintf(outside, sizeof(outside), "%s-outside", root);
+  TEST_CHECK(mkdir(sub, 0755) == 0);
+  TEST_CHECK(mkdir(outside, 0755) == 0);
+
+  TEST_CHECK_EQ_INT(xw_web_dir_value_resolve(root, ".", 0, out,
+                                             sizeof(out)), 0);
+  TEST_CHECK_EQ_INT(xw_web_dir_value_resolve(root, "sub", 0, out,
+                                             sizeof(out)), 0);
+  /* relative values may never climb out, even for an explicit override */
+  TEST_CHECK_EQ_INT(xw_web_dir_value_resolve(root, "../bogus", 0, out,
+                                             sizeof(out)), -1);
+  snprintf(rel, sizeof(rel), "../%s", strrchr(outside, '/') + 1);
+  TEST_CHECK_EQ_INT(xw_web_dir_value_resolve(root, rel, 1, out,
+                                             sizeof(out)), -1);
+  /* absolute defaults are untrusted; an explicit pick is allowed */
+  TEST_CHECK_EQ_INT(xw_web_dir_value_resolve(root, sub, 0, out,
+                                             sizeof(out)), -1);
+  TEST_CHECK_EQ_INT(xw_web_dir_value_resolve(root, sub, 1, out,
+                                             sizeof(out)), 0);
+  TEST_CHECK_EQ_INT(xw_web_dir_value_resolve(root, "missing", 0, out,
+                                             sizeof(out)), -1);
+  TEST_CHECK_EQ_INT(xw_web_dir_value_resolve(root, NULL, 0, out,
+                                             sizeof(out)), -1);
+  TEST_CHECK_EQ_INT(xw_web_dir_value_resolve(NULL, "sub", 0, out,
+                                             sizeof(out)), -1);
+
+  rmdir(sub);
+  rmdir(outside);
+  rmdir(root);
+}
+
 int main(void) {
   TEST_SUITE("web_dir");
   test_is_http_url();
@@ -185,5 +229,6 @@ int main(void) {
   test_resolve_project_file_missing_fallback();
   test_resolve_project_file_unsafe_ignored();
   test_resolve_file_rejected();
+  test_value_resolve();
   TEST_SUMMARY();
 }

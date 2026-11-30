@@ -1908,6 +1908,78 @@ static void test_we_dir_fetchall(void) {
   xw_x11_destroy_window(win);
 }
 
+/* project.json is untrusted workshop content: an absolute directory default
+ * must not be mounted until the user sets it explicitly. */
+static void test_we_dir_default_external(void) {
+  TEST_BEGIN("absolute project.json directory waits for --set-property");
+  XWError err;
+  memset(&err, 0, sizeof(err));
+  Display *dpy = xw_x11_open_display(&err);
+  TEST_CHECK(dpy != NULL);
+  if (!dpy)
+    return;
+
+  XWConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.target = XW_TARGET_GEOM;
+  cfg.have_geom = 1;
+  snprintf(cfg.name, sizeof(cfg.name), "weabsfetch");
+  cfg.geom_x = 0; cfg.geom_y = 0; cfg.geom_w = 400; cfg.geom_h = 300;
+
+  XWWindow *win = xw_x11_create_window(dpy, &cfg, 0, 0, 400, 300, &err);
+  TEST_CHECK(win != NULL);
+  if (!win)
+    return;
+
+  XWBackendOpt opt;
+  memset(&opt, 0, sizeof(opt));
+  opt.type = XW_BACKEND_WEB;
+  opt.path = "tests/data/wediraws";
+
+  XWBackend *tmpl = xw_web_backend_new();
+  XWBackend backend = *tmpl;
+  TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
+  TEST_CHECK_EQ_INT(backend.start(&backend), 0);
+  pump_gtk(dpy, 6);
+
+  GtkWidget *view = find_web_view();
+  TEST_CHECK(view != NULL);
+  if (view) {
+    const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
+    TEST_CHECK(title != NULL && strcmp(title, "EV:none") == 0);
+
+    char tmpl[] = "/tmp/opencode/xwabs-XXXXXX";
+    TEST_CHECK(mkdtemp(tmpl) != NULL);
+    {
+      char one[600];
+      FILE *f;
+      snprintf(one, sizeof(one), "%s/x.png", tmpl);
+      f = fopen(one, "w");
+      TEST_CHECK(f != NULL);
+      if (f) {
+        fputs("x", f);
+        fclose(f);
+      }
+    }
+    XWError serr;
+    memset(&serr, 0, sizeof(serr));
+    TEST_CHECK_EQ_INT(backend.set_prop(&backend, "pics", tmpl, &serr), 0);
+    pump_gtk(dpy, 4);
+    title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
+    TEST_CHECK(title != NULL && strcmp(title, "EV:A:pics:1") == 0);
+
+    {
+      char one[600];
+      snprintf(one, sizeof(one), "%s/x.png", tmpl);
+      unlink(one);
+      rmdir(tmpl);
+    }
+  }
+
+  backend.destroy(&backend);
+  xw_x11_destroy_window(win);
+}
+
 /* Combo overrides must carry the selected option's display label, because
  * overrides bypass the page's own project.json fetch. */
 static void test_we_combo_text(void) {
@@ -2106,6 +2178,7 @@ int main(void) {
   test_we_general_fps_absent();
   test_we_dir_ondemand();
   test_we_dir_fetchall();
+  test_we_dir_default_external();
   test_we_combo_text();
   test_we_stub_globals();
   test_we_dir_fetchall_before_load();

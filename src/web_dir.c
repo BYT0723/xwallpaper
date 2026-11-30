@@ -198,3 +198,46 @@ int xw_web_resolve(const char *in, char *root, size_t rn, char *entry, size_t en
   snprintf(entry, en, "%s", entry_name);
   return 0;
 }
+
+int xw_web_dir_value_resolve(const char *root, const char *value,
+                             int allow_external, char *out, size_t n) {
+  char tmp[4096];
+  struct stat st;
+  char *rp;
+  size_t rl;
+  int absolute, inside;
+
+  if (!root || !root[0] || !value || !value[0] || !out || n == 0)
+    return -1;
+  absolute = value[0] == '/';
+  if (absolute && !allow_external)
+    return -1;
+  if (absolute) {
+    if (snprintf(tmp, sizeof(tmp), "%s", value) >= (int)sizeof(tmp))
+      return -1;
+  } else if (snprintf(tmp, sizeof(tmp), "%s/%s", root, value) >=
+             (int)sizeof(tmp)) {
+    return -1;
+  }
+  rp = realpath(tmp, NULL);
+  if (!rp)
+    return -1;
+  rl = strlen(root);
+  inside = (rl == 1 && root[0] == '/') ||
+           (strncmp(rp, root, rl) == 0 &&
+            (rp[rl] == '/' || rp[rl] == '\0'));
+  if (!absolute && !inside) {
+    free(rp);
+    return -1;
+  }
+  if (stat(rp, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    free(rp);
+    return -1;
+  }
+  if (snprintf(out, n, "%s", rp) >= (int)n) {
+    free(rp);
+    return -1;
+  }
+  free(rp);
+  return 0;
+}

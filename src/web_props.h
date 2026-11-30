@@ -66,6 +66,13 @@ int xw_web_props_apply_js(const XWWebProp *props, int n,
 int xw_web_props_normalize(const char *type, const char *value,
                             char *out, size_t m);
 
+/* True (1) when a property value names a local path -- "file://..." or an
+ * absolute POSIX path -- instead of a relative or http(s) resource. A
+ * project.json default is untrusted wallpaper content, so callers must only
+ * honor such a value when the user supplied it explicitly (--set-property).
+ * NULL/empty returns 0. */
+int xw_web_props_value_external(const char *value);
+
 /* Build just the properties object literal: {"name":{"value":...},...}.
  * Used to sequence overrides after the page's own project.json fetch.
  * bool/slider values keep their native JS type (see xw_web_props_apply_js).

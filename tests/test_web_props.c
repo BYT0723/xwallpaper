@@ -443,10 +443,12 @@ static void test_combo_text_lookup(void) {
   TEST_CHECK_EQ_INT(xw_web_props_combo_text(kCombo, strlen(kCombo), "en-us",
                                             "nope", "9", out, sizeof(out)), 0);
   TEST_CHECK_EQ_STR(out, "");
-  TEST_CHECK_EQ_INT(xw_web_props_combo_text("{\"general\":{\"properties\":{"
-                                            "\"n\":{\"type\":\"slider\",\"value\":1}}}}",
-                                            strlen(kCombo), "en-us", "n", "1",
-                                            out, sizeof(out)), 0);
+  {
+    const char *slider = "{\"general\":{\"properties\":{"
+                         "\"n\":{\"type\":\"slider\",\"value\":1}}}}";
+    TEST_CHECK_EQ_INT(xw_web_props_combo_text(slider, strlen(slider), "en-us",
+                                              "n", "1", out, sizeof(out)), 0);
+  }
   TEST_CHECK_EQ_STR(out, "");
   TEST_CHECK_EQ_INT(xw_web_props_combo_text(NULL, 0, "en-us", "bgm", "1", out,
                                             sizeof(out)), -1);
@@ -510,6 +512,18 @@ static void test_dir_props(void) {
   }
 }
 
+static void test_path_external(void) {
+  TEST_BEGIN("local-path property values are marked external");
+  TEST_CHECK_EQ_INT(xw_web_props_value_external("/etc/passwd"), 1);
+  TEST_CHECK_EQ_INT(xw_web_props_value_external("file:///etc/passwd"), 1);
+  TEST_CHECK_EQ_INT(xw_web_props_value_external("file://relative"), 1);
+  TEST_CHECK_EQ_INT(xw_web_props_value_external("./pics"), 0);
+  TEST_CHECK_EQ_INT(xw_web_props_value_external("pics/a.png"), 0);
+  TEST_CHECK_EQ_INT(xw_web_props_value_external("https://example.com/a.png"), 0);
+  TEST_CHECK_EQ_INT(xw_web_props_value_external(""), 0);
+  TEST_CHECK_EQ_INT(xw_web_props_value_external(NULL), 0);
+}
+
 int main(void) {
   TEST_SUITE("web_props");
   test_parse_ok();
@@ -527,6 +541,7 @@ int main(void) {
   test_apply_large();
   test_normalize_color();
   test_dir_props();
+  test_path_external();
   test_parse_combo_text();
   test_combo_text_lookup();
   test_combo_js();

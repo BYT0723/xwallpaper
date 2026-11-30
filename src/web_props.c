@@ -358,6 +358,12 @@ int xw_web_props_combo_text(const char *json, size_t len, const char *locale,
   return rc;
 }
 
+int xw_web_props_value_external(const char *value) {
+  if (!value || !value[0])
+    return 0;
+  return value[0] == '/' || strncmp(value, "file://", 7) == 0;
+}
+
 int xw_web_props_normalize(const char *type, const char *value,
                             char *out, size_t m) {
   unsigned r = 0, g = 0, b = 0;

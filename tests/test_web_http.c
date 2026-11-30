@@ -15,6 +15,9 @@
 static void test_keepalive(void);
 static void test_keepalive_range(void);
 static void test_dir_mount(void);
+static int test_tcp_connect(int port);
+static int test_read_response(int fd, char *hdr, size_t hcap, char **body,
+                              size_t *body_len);
 
 static void test_mime(void) {
   TEST_BEGIN("wasm/js/html mime types map correctly");
@@ -131,6 +134,45 @@ static void test_preferred_port(void) {
   xw_web_http_stop(a);
 }
 
+static void test_connection_cap(void) {
+  XWWebHttp *h = NULL;
+  XWError err;
+  int port, fds[XW_HTTP_MAX_CONN], n = 0, i, extra = -1;
+  char hdr[8192], *body = NULL;
+  size_t blen = 0;
+  const char *req =
+      "GET /app.wasm HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+  TEST_BEGIN("a saturated server closes excess connections");
+  memset(&err, 0, sizeof(err));
+  h = xw_web_http_start("tests/data/webunity", 0, &err);
+  TEST_CHECK(h != NULL);
+  if (!h)
+    return;
+  port = xw_web_http_port(h);
+  TEST_CHECK(port > 0);
+  for (i = 0; i < XW_HTTP_MAX_CONN; i++) {
+    int fd = test_tcp_connect(port);
+    if (fd < 0)
+      break;
+    fds[n++] = fd;
+  }
+  TEST_CHECK_EQ_INT(n, XW_HTTP_MAX_CONN);
+  usleep(300000); /* let the accept loop spawn all workers */
+  if (n == XW_HTTP_MAX_CONN) {
+    extra = test_tcp_connect(port);
+    TEST_CHECK(extra >= 0);
+    if (extra >= 0) {
+      TEST_CHECK(send(extra, req, strlen(req), 0) == (ssize_t)strlen(req));
+      TEST_CHECK(test_read_response(extra, hdr, sizeof(hdr), &body,
+                                    &blen) != 0);
+      close(extra);
+    }
+  }
+  for (i = 0; i < n; i++)
+    close(fds[i]);
+  xw_web_http_stop(h);
+}
+
 int main(void) {
   TEST_SUITE("web local http (no X)");
   test_mime();
@@ -141,6 +183,7 @@ int main(void) {
   test_dir_mount();
   test_keepalive();
   test_keepalive_range();
+  test_connection_cap();
   TEST_SUMMARY();
 }
 
@@ -333,7 +376,7 @@ static void test_dir_mount(void) {
   XWWebHttp *h = NULL;
   XWError err;
   char tmpl[] = "/tmp/opencode/xwdir-XXXXXX";
-  char root[512], sub[600], file[700], leak[700], mk[700];
+  char root[512], sub[600], file[700], leak[700], mk[700], fifo[700];
   char secret[128], path[900], hdr[8192], *body = NULL;
   size_t blen = 0;
   FILE *f;
@@ -397,6 +440,13 @@ static void test_dir_mount(void) {
   snprintf(path, sizeof(path), "/_xw/dir/%d/leak", id);
   TEST_CHECK(http_get(port, path, NULL, hdr, sizeof(hdr), &body, &blen) == 0);
   TEST_CHECK(strstr(hdr, "403") != NULL);
+  /* a FIFO must be rejected without blocking the worker thread */
+  snprintf(fifo, sizeof(fifo), "%s/pipe", root);
+  TEST_CHECK(mkfifo(fifo, 0600) == 0);
+  snprintf(path, sizeof(path), "/_xw/dir/%d/pipe", id);
+  TEST_CHECK(http_get(port, path, NULL, hdr, sizeof(hdr), &body, &blen) == 0);
+  TEST_CHECK(strstr(hdr, "404") != NULL);
+  unlink(fifo);
   snprintf(path, sizeof(path), "/_xw/dir/99/sub/a.txt");
   TEST_CHECK(http_get(port, path, NULL, hdr, sizeof(hdr), &body, &blen) == 0);
   TEST_CHECK(strstr(hdr, "404") != NULL);

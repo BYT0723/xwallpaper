@@ -38,6 +38,11 @@ int xw_web_http_parse_range(const char *hdr, long long size, long long *a,
 #define XW_HTTP_ALIAS_MAX 64
 int xw_web_http_alias(XWWebHttp *h, const char *abs_path);
 
+/* Hard cap on in-flight connection workers. A local peer that opens idle
+ * sockets cannot make the daemon spawn unbounded threads: connections past
+ * the cap are accepted and closed immediately. */
+#define XW_HTTP_MAX_CONN 32
+
 /* Directory mounts: expose a directory tree (e.g. a WE "directory" user
  * property) as /_xw/dir/<id>/<rel>. abs_dir is canonicalized with realpath
  * once; every lookup canonicalizes the candidate and refuses anything that
