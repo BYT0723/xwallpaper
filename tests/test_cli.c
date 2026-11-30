@@ -230,6 +230,20 @@ static void test_window_flags(void) {
   TEST_CHECK_EQ_INT(cfg.daemonize, 1);
 }
 
+static void test_no_accel_flag(void) {
+  TEST_BEGIN("set --web --no-accel sets the flag");
+  reset();
+  char *argv[] = {"xwallpaper", "set", "--web", "--no-accel", "page.html"};
+  TEST_CHECK_EQ_INT(parse(argv, 5), 0);
+  TEST_CHECK_EQ_INT(cfg.no_accel, 1);
+  TEST_CHECK_EQ_INT(cfg.backend_explicit, XW_BACKEND_WEB);
+
+  reset();
+  char *plain[] = {"xwallpaper", "set", "--web", "page.html"};
+  TEST_CHECK_EQ_INT(parse(plain, 4), 0);
+  TEST_CHECK_EQ_INT(cfg.no_accel, 0);
+}
+
 static void test_clear(void) {
   TEST_BEGIN("clear targets all by default");
   reset();
@@ -591,6 +605,7 @@ int main(void) {
   test_set_geometry();
   test_set_video_opts();
   test_window_flags();
+  test_no_accel_flag();
   test_clear();
   test_clear_output();
   test_clear_keep();

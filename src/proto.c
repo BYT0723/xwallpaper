@@ -134,6 +134,7 @@ static int encode_common(const char *verb, const XWConfig *cfg,
   if (cfg->skip_taskbar) { if (append_field(msg, n, &off, "skip_taskbar=1") < 0) return -1; }
   if (cfg->skip_pager)   { if (append_field(msg, n, &off, "skip_pager=1") < 0) return -1; }
   if (cfg->no_focus)  { if (append_field(msg, n, &off, "no_focus=1") < 0) return -1; }
+  if (cfg->no_accel)  { if (append_field(msg, n, &off, "no_accel=1") < 0) return -1; }
   if (cfg->have_geom) {
     char g[64];
     snprintf(g, sizeof(g), "geom=%dx%d+%d+%d",

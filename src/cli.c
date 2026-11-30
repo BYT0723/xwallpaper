@@ -143,6 +143,8 @@ void xw_cli_usage(FILE *f) {
     "                          web: frame limit advertised to the page\n"
     "  --mute --volume <0-100> video\n"
     "  --audio-client-name <name>   audio API client name (default: xwallpaper)\n"
+    "  --no-accel              web: software compositing (avoids the 2.54\n"
+    "                          stale-frame flicker; costs CPU)\n"
     "  -o <0.0-1.0>            window opacity\n"
     "  -b -s -st -sp -nf       below, sticky, skip-taskbar, skip-pager, no-focus\n"
     "  -d                      daemonize (fork to background)\n"
@@ -441,6 +443,8 @@ int xw_cli_parse(int argc, char **argv, XWConfig *cfg, XWError *err) {
           return -1;
         }
         cfg->fps = f;
+      } else if (strcmp(a, "--no-accel") == 0) {
+        cfg->no_accel = 1;
       } else if (strcmp(a, "--debug") == 0) {
         cfg->debug = 1;
       } else if (strcmp(a, "--span") == 0) {

@@ -39,6 +39,7 @@ typedef struct XWBackendOpt {
   const char *keybinds; /* mpv input.conf path, may be NULL */
   double fps;           /* target frame rate, 0 = auto */
   const char *audio_client_name; /* audio API client name, may be NULL */
+  int no_accel;         /* web: 1 = hardware acceleration policy NEVER */
   /* span piece (--span WxH+X+Y split per output, image only):
    * scale the image against the whole span_w/h rect, then blit the piece
    * at (span_ox, span_oy). Ignored when span == 0. */

@@ -117,16 +117,18 @@ int xw_state_format_line(const XWStateEntry *e, char *out, size_t n) {
   int mute = xw_state_effective_mute(e);
   int r;
   if (e->have_geom)
-    r = snprintf(out, n, "%s\t%s\t%s\t%d\t%ux%u+%d+%d\t%d\t%d\t%g\t%g\t%d\t%g\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n",
+    r = snprintf(out, n, "%s\t%s\t%s\t%d\t%ux%u+%d+%d\t%d\t%d\t%g\t%g\t%d\t%g\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%d\n",
                  name, type_name(e->type), path, e->rotation,
                  e->w, e->h, e->x, e->y, e->keep, mute, e->volume, e->fps,
                  e->scale_mode, e->opacity, e->below, e->sticky,
-                 e->skip_taskbar, e->skip_pager, e->no_focus, kb, ac);
+                 e->skip_taskbar, e->skip_pager, e->no_focus, kb, ac,
+                 e->no_accel);
   else
-    r = snprintf(out, n, "%s\t%s\t%s\t%d\t-\t%d\t%d\t%g\t%g\t%d\t%g\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n",
+    r = snprintf(out, n, "%s\t%s\t%s\t%d\t-\t%d\t%d\t%g\t%g\t%d\t%g\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%d\n",
                  name, type_name(e->type), path, e->rotation, e->keep, mute,
                  e->volume, e->fps, e->scale_mode, e->opacity, e->below,
-                 e->sticky, e->skip_taskbar, e->skip_pager, e->no_focus, kb, ac);
+                 e->sticky, e->skip_taskbar, e->skip_pager, e->no_focus, kb, ac,
+                 e->no_accel);
   return (r < 0 || r >= (int)n) ? -1 : r;
 }
 
@@ -156,8 +158,8 @@ int xw_state_parse_line(const char *line, XWStateEntry *e) {
   if (bl > 0 && (buf[bl - 1] == '\n' || buf[bl - 1] == '\r'))
     buf[bl - 1] = '\0';
 
-  char *f[18];
-  int nf = split_tabs(buf, f, 18);
+  char *f[19];
+  int nf = split_tabs(buf, f, 19);
   if (nf < 5)
     return -1;
 
@@ -213,6 +215,8 @@ int xw_state_parse_line(const char *line, XWStateEntry *e) {
   if (nf >= 18 &&
       unescape_field(e->audio_client_name, sizeof(e->audio_client_name), f[17]) != 0)
     return -1;
+  if (nf >= 19)
+    e->no_accel = atoi(f[18]);
   return 0;
 }
 

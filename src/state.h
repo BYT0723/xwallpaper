@@ -10,7 +10,8 @@
  *
  * 状态文件行格式 (TAB 分隔, 一行一个窗口):
  *   name\ttype\tpath\trotation\tgeom\tkeep
- *   \tmute\tvolume\tfps\tscale\topacity\tbelow\tsticky\tskip_taskbar\tskip_pager\tno_focus\tkeybinds\taudio
+ *   \tmute\tvolume\tfps\tscale\topacity\tbelow\tsticky\tskip_taskbar\tskip_pager\tno_focus\tkeybinds\taudio\tno_accel
+ *   - no_accel: web only; 旧行缺失 → 0 (硬件加速)
  *   - name:     窗口身份 (xrandr output 名, 或 -g 的 --name 如 grp_xxx / Screen)
  *   - type:     image | video | web
  *   - path:     壁纸文件路径
@@ -52,6 +53,7 @@ typedef struct {
   int scale_mode;    /* XW_SCALE_*, 默认 FILL */
   double opacity;    /* 0..1, 默认 1.0 */
   int below, sticky, skip_taskbar, skip_pager, no_focus;
+  int no_accel;      /* web: 1 = software compositing */
   char keybinds[XW_STATE_KEYBINDS_LEN];  /* mpv input.conf 路径, 空 = 无 */
   char audio_client_name[XW_STATE_NAME_LEN]; /* 空 = 默认 "xwallpaper" */
 } XWStateEntry;

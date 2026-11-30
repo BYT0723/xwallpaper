@@ -79,7 +79,7 @@ static void test_roundtrip_geom(void) {
   char line[512];
   TEST_CHECK(xw_state_format_line(&e, line, sizeof(line)) > 0);
   TEST_CHECK_EQ_STR(line, "grp_dual\tvideo\t/w/with space/clip.mp4\t90\t1920x1080+100+200\t1"
-                          "\t0\t100\t0\t2\t1\t0\t0\t0\t0\t0\t\t\n");
+                          "\t0\t100\t0\t2\t1\t0\t0\t0\t0\t0\t\t\t0\n");
 
   XWStateEntry o;
   memset(&o, 0, sizeof(o));
@@ -113,7 +113,7 @@ static void test_roundtrip_output(void) {
   char line[512];
   TEST_CHECK(xw_state_format_line(&e, line, sizeof(line)) > 0);
   TEST_CHECK_EQ_STR(line, "DP-1\timage\t/w/wall.png\t0\t-\t0"
-                          "\t0\t100\t0\t2\t1\t0\t0\t0\t0\t0\t\t\n");
+                          "\t0\t100\t0\t2\t1\t0\t0\t0\t0\t0\t\t\t0\n");
 
   XWStateEntry o;
   memset(&o, 0, sizeof(o));
@@ -129,7 +129,7 @@ static void test_parse_stale_scene_rejected(void) {
   XWStateEntry o;
   memset(&o, 0, sizeof(o));
   TEST_CHECK_EQ_INT(xw_state_parse_line("DP-1\tscene\t/w/scene-wall\t0\t-\t0"
-                                        "\t0\t100\t0\t2\t1\t0\t0\t0\t0\t0\t\t\n",
+                                        "\t0\t100\t0\t2\t1\t0\t0\t0\t0\t0\t\t\t0\n",
                                         &o),
                     -1);
 }
@@ -156,7 +156,7 @@ static void test_roundtrip_escape(void) {
   TEST_CHECK(xw_state_format_line(&e, line, sizeof(line)) > 0);
   TEST_CHECK_EQ_STR(line,
                     "grp_a\\tb\timage\t/w/line\\nbreak\\\\and\\t tab.png\t0\t100x100+0+0\t0"
-                    "\t0\t100\t0\t2\t1\t0\t0\t0\t0\t0\t\t\n");
+                    "\t0\t100\t0\t2\t1\t0\t0\t0\t0\t0\t\t\t0\n");
 
   XWStateEntry o;
   memset(&o, 0, sizeof(o));
@@ -184,13 +184,14 @@ static void test_roundtrip_flags(void) {
   e.sticky = 1;
   e.skip_pager = 1;
   e.no_focus = 1;
+  e.no_accel = 1;
   snprintf(e.keybinds, sizeof(e.keybinds), "/in/p.conf");
   snprintf(e.audio_client_name, sizeof(e.audio_client_name), "xw-custom");
 
   char line[512];
   TEST_CHECK(xw_state_format_line(&e, line, sizeof(line)) > 0);
   TEST_CHECK_EQ_STR(line, "DP-1\tvideo\t/w/c.mp4\t0\t-\t1"
-                          "\t1\t30\t10\t1\t0.7\t1\t1\t0\t1\t1\t/in/p.conf\txw-custom\n");
+                          "\t1\t30\t10\t1\t0.7\t1\t1\t0\t1\t1\t/in/p.conf\txw-custom\t1\n");
 
   XWStateEntry o;
   memset(&o, 0, sizeof(o));
@@ -205,8 +206,21 @@ static void test_roundtrip_flags(void) {
   TEST_CHECK_EQ_INT(o.skip_taskbar, 0);
   TEST_CHECK_EQ_INT(o.skip_pager, 1);
   TEST_CHECK_EQ_INT(o.no_focus, 1);
+  TEST_CHECK_EQ_INT(o.no_accel, 1);
   TEST_CHECK_EQ_STR(o.keybinds, "/in/p.conf");
   TEST_CHECK_EQ_STR(o.audio_client_name, "xw-custom");
+}
+
+static void test_parse_legacy_no_accel(void) {
+  TEST_BEGIN("state line without no_accel column loads as 0");
+  XWStateEntry o;
+  memset(&o, 0, sizeof(o));
+  TEST_CHECK_EQ_INT(
+      xw_state_parse_line("DP-1\tvideo\t/w/c.mp4\t0\t-\t1"
+                          "\t1\t30\t10\t1\t0.7\t1\t1\t0\t1\t1\t/in/p.conf\txw-custom\n",
+                          &o),
+      0);
+  TEST_CHECK_EQ_INT(o.no_accel, 0);
 }
 
 static void test_parse_legacy_6field(void) {
@@ -224,6 +238,7 @@ static void test_parse_legacy_6field(void) {
   TEST_CHECK_EQ_INT(o.skip_taskbar, 0);
   TEST_CHECK_EQ_INT(o.skip_pager, 0);
   TEST_CHECK_EQ_INT(o.no_focus, 0);
+  TEST_CHECK_EQ_INT(o.no_accel, 0);
   TEST_CHECK_EQ_STR(o.keybinds, "");
   TEST_CHECK_EQ_STR(o.audio_client_name, "");
 }
@@ -389,6 +404,7 @@ int main(void) {
   test_parse_stale_scene_rejected();
   test_roundtrip_escape();
   test_roundtrip_flags();
+  test_parse_legacy_no_accel();
   test_parse_legacy_6field();
   test_format_sentinel_mute();
   test_parse_bad();

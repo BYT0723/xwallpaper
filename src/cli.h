@@ -64,6 +64,7 @@ typedef struct XWConfig {
   int skip_taskbar;   /* -st */
   int skip_pager;     /* -sp */
   int no_focus;       /* -nf */
+  int no_accel;       /* --no-accel: web, disable accelerated compositing */
   int daemonize;      /* -d */
   int debug;          /* --debug */
   int keep;           /* clear --keep: remove windows but retain last state */

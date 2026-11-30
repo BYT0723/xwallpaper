@@ -192,6 +192,7 @@ static int decode_set(char *msg, size_t n, XWConfig *cfg, char *errbuf, size_t e
   if (kv_int(&d, "skip_taskbar", &v) == 0) cfg->skip_taskbar = v;
   if (kv_int(&d, "skip_pager", &v) == 0) cfg->skip_pager = v;
   if (kv_int(&d, "no_focus", &v) == 0) cfg->no_focus = v;
+  if (kv_int(&d, "no_accel", &v) == 0) cfg->no_accel = v;
 
   char g[64];
   if (kv_str(&d, "geom", g, sizeof(g)) == 0) {

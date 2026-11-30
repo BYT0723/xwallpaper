@@ -32,6 +32,7 @@ Desktop icons and conky stay clickable: pointer events on the wallpaper window a
 | **Image** | imlib2 load/scale/tile — `fill`, `contain`, `stretch`, `tile` |
 | **Video** | libmpv embedded (hardware decode, loop, mute/volume, static rotation, forced frame rate) |
 | **Web** | webkit2gtk live page — one shared engine across screens |
+| **Web workaround** | `--no-accel` disables accelerated compositing for a wallpaper that hits the WebKitGTK 2.54 stale-frame flicker |
 | **Web media** | MPRIS media integration for WE web wallpapers — title, artist, artwork, playback state and timeline (MPD via `mpdris2-rs`) |
 | **Targets** | primary output, `-m <output>` by xrandr name, `--all`, or an explicit `-g WxH+X+Y --name` rectangle |
 | **Video extras** | `--rotate <0\|90\|180\|270>`, `--keybinds <keys>`, `--fps <n>`, `--mute --volume` |
@@ -141,6 +142,16 @@ Video options:
 - `--rotate <0|90|180|270>` — static rotation, e.g. portrait clips on landscape screens
 - `--fps <number>` — re-sample playback to this frame rate (drops frames; keeps speed; lower = less CPU/GPU)
 - `--mute` / `--volume <0-100>` — audio control
+
+Web options:
+
+- `--no-accel` — disable accelerated compositing for this wallpaper. Use it
+  when the page flickers (WebKitGTK 2.54 can re-present the frame from before a
+  CSS opacity/transform transition: bugs.webkit.org 326841 / 327524). It stays
+  on the Skia compositor by default; `--no-accel` switches that view to the
+  software path, which removes the stale compositor frames and keeps
+  `mix-blend-mode` colors correct, at some CPU cost. The flag is stored with
+  the wallpaper and survives a daemon restart.
 
 See `xwallpaper --help` for the full list.
 

@@ -39,6 +39,7 @@ typedef struct XWWindow {
   int scale_mode;         /* XW_SCALE_* */
   double opacity;         /* 0..1 */
   int below, sticky, skip_taskbar, skip_pager, no_focus;
+  int no_accel;               /* web: software compositing */
   char keybinds[1024];        /* key file path, "" = none given */
   /* key bindings parsed from that file (or the default location); the
    * daemon dispatches them to this window's backend while it has focus */

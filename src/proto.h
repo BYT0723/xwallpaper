@@ -14,7 +14,7 @@
  *  client -> daemon:
  *    set\0<target>\0<type>\0<path>\0[scale=..]\0[mute=1]\0[volume=50]\0
  *        [opacity=0.5]\0[below=1]\0[sticky=1]\0[skip_taskbar=1]\0
- *        [skip_pager=1]\0[no_focus=1]\0[geom=WxH+X+Y]\n
+ *        [skip_pager=1]\0[no_focus=1]\0[no_accel=1]\0[geom=WxH+X+Y]\n
  *      target: all | <output-name> | geom
  *      type:   image | video | web
  *    clear\0<target>\n       target: all | <output-name>

@@ -71,6 +71,7 @@ static void fill_backend_opt(XWBackendOpt *opt, const XWConfig *cfg) {
   opt->keybinds = cfg->keybinds[0] ? cfg->keybinds : NULL;
   opt->fps = cfg->fps;
   opt->audio_client_name = cfg->audio_client_name[0] ? cfg->audio_client_name : NULL;
+  opt->no_accel = cfg->no_accel;
   opt->span = 0;
   opt->span_w = opt->span_h = 0;
   opt->span_ox = opt->span_oy = 0;
@@ -92,6 +93,7 @@ static void capture_x11_flags(XWWindow *win, const XWConfig *cfg) {
   win->skip_taskbar = cfg->skip_taskbar;
   win->skip_pager = cfg->skip_pager;
   win->no_focus = cfg->no_focus;
+  win->no_accel = cfg->no_accel;
   snprintf(win->keybinds, sizeof(win->keybinds), "%s", cfg->keybinds);
   snprintf(win->audio_client_name, sizeof(win->audio_client_name), "%s",
            cfg->audio_client_name);
@@ -109,6 +111,7 @@ static void capture_wl_flags(XWWlWindow *win, const XWConfig *cfg) {
   win->skip_taskbar = cfg->skip_taskbar;
   win->skip_pager = cfg->skip_pager;
   win->no_focus = cfg->no_focus;
+  win->no_accel = cfg->no_accel;
   snprintf(win->keybinds, sizeof(win->keybinds), "%s", cfg->keybinds);
   snprintf(win->audio_client_name, sizeof(win->audio_client_name), "%s",
            cfg->audio_client_name);
@@ -961,6 +964,7 @@ int xw_app_window_info(XWApp *app, int i, XWWindowInfo *info) {
     info->skip_taskbar = win->skip_taskbar;
     info->skip_pager = win->skip_pager;
     info->no_focus = win->no_focus;
+    info->no_accel = win->no_accel;
     info->keybinds = win->keybinds;
     info->audio_client_name = win->audio_client_name;
     return 0;
@@ -987,6 +991,7 @@ int xw_app_window_info(XWApp *app, int i, XWWindowInfo *info) {
   info->skip_taskbar = win->skip_taskbar;
   info->skip_pager = win->skip_pager;
   info->no_focus = win->no_focus;
+  info->no_accel = win->no_accel;
   info->keybinds = win->keybinds;
   info->audio_client_name = win->audio_client_name;
   return 0;
@@ -1396,6 +1401,7 @@ static void entry_from_index(XWApp *app, XWStateEntry *e, int i, int keep) {
   e->skip_taskbar = wi.skip_taskbar;
   e->skip_pager = wi.skip_pager;
   e->no_focus = wi.no_focus;
+  e->no_accel = wi.no_accel;
   snprintf(e->keybinds, sizeof(e->keybinds), "%s",
            wi.keybinds ? wi.keybinds : "");
   snprintf(e->audio_client_name, sizeof(e->audio_client_name), "%s",
@@ -1484,6 +1490,7 @@ static int restore_entry(XWApp *app, const XWStateEntry *e) {
   cfg.skip_taskbar = e->skip_taskbar;
   cfg.skip_pager = e->skip_pager;
   cfg.no_focus = e->no_focus;
+  cfg.no_accel = e->no_accel;
   snprintf(cfg.keybinds, sizeof(cfg.keybinds), "%s", e->keybinds);
   snprintf(cfg.audio_client_name, sizeof(cfg.audio_client_name), "%s",
            e->audio_client_name[0] ? e->audio_client_name : "xwallpaper");

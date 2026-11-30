@@ -75,6 +75,7 @@ typedef struct {
   int ctl_quiet;       /* transient lock-screen mute: no pause, no state */
   int ctl_started;     /* 0 = leave the page's own mixing alone */
   int dpms_paused;     /* DPMS power-off freeze, independent of ctl_paused */
+  int no_accel;        /* --no-accel: software compositing for this view */
   double fps;          /* --fps: frame limit advertised to the page (0 = unset) */
   /* WE user properties from <root>/project.json (dir mode only) plus
    * runtime overrides set via --set-property (replayed after each load). */
@@ -185,32 +186,6 @@ void xw_web_we_tick(void) {
 /* gtk_init runs at first web backend init (process-wide, idempotent) */
 static int gtk_initialized = 0;
 
-/* WEBKIT_USE_SKIA_FOR_COMPOSITION=0 for the 2.54 series only.
- *
- * 2.54 replaced the TextureMapper web-process compositor with a Skia one and
- * made it damage-aware. Since then a composited layer can be presented from a
- * frame older than the last committed one: a stale frame (the canvas state
- * before a colour transition, a dialog scrim at its start value) flashes back
- * and, for an always-animating full-screen canvas, keeps alternating with the
- * live frame at half the refresh rate until the page reloads. Upstream reports
- * bugs.webkit.org 326841 and 327524 (regression 2.52.6 -> 2.54.1); the fix is
- * on WebKit main but was not backported to 2.54.x. The legacy compositor is
- * unaffected and at 2560x1440 costs the same CPU overall (UI process +7
- * points, web process -8), so prefer it until the fix reaches the release
- * branch. An explicit value wins: users can opt back in, and packagers that
- * backport the fix can set it. */
-void xw_web_pin_compositor_env(int major, int minor) {
-  const char *cur = getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
-  if (cur && cur[0])
-    return;
-  if (major == 2 && minor == 54) {
-    g_setenv("WEBKIT_USE_SKIA_FOR_COMPOSITION", "0", TRUE);
-    fprintf(stderr, "xwallpaperd: WebKitGTK 2.%d stale-frame regression, "
-                    "using the legacy compositor "
-                    "(WEBKIT_USE_SKIA_FOR_COMPOSITION=0)\n", minor);
-  }
-}
-
 /* gtk_init_check() runs setlocale(LC_ALL, "") even when it fails, dropping the
  * process into the environment's numeric locale: mpv_create() then returns NULL
  * for anything but "C"/"C.UTF-8" (no video wallpaper) and the daemon's own
@@ -218,10 +193,6 @@ void xw_web_pin_compositor_env(int major, int minor) {
 static int web_gtk_ensure(XWError *err) {
   if (gtk_initialized)
     return 0;
-  /* before gtk_init_check: the compositor backend is picked from the
-   * environment when the web process (and GTK's own setup) initializes */
-  xw_web_pin_compositor_env(webkit_get_major_version(),
-                            webkit_get_minor_version());
   int ok = gtk_init_check(NULL, NULL);
   setlocale(LC_NUMERIC, "C");
   if (!ok) {
@@ -2120,6 +2091,26 @@ static void web_pin_gst_env(void) {
  * lingering in the shared default pool holding GPU/DMA-BUF) backed by the
  * per-wallpaper data manager above. Disk backing (unlike ephemeral) keeps
  * wallpaper settings across daemon restarts. */
+/* --no-accel: WebKitGTK 2.54's Skia compositor can present a frame older than
+ * the last committed one around CSS opacity/transform transitions, so an
+ * animating page alternates with the pre-transition frame (bugs.webkit.org
+ * 326841 / 327524; fixed on WebKit main, not in 2.54.x). Turning accelerated
+ * compositing off removes those compositor animations and also lets the
+ * software path paint mix-blend-mode correctly. Keep hardware acceleration on
+ * by default: the Skia compositor is faster, and only affected wallpapers opt
+ * in. Revisit when WebKitGTK 2.56 ships the AcceleratedAnimations fix (see
+ * docs/specs/web-no-accel.md). */
+static void web_apply_accel_policy(WebCtx *ctx) {
+  if (!ctx || !ctx->view)
+    return;
+  WebKitSettings *st = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(ctx->view));
+  if (!st)
+    return;
+  webkit_settings_set_hardware_acceleration_policy(
+      st, ctx->no_accel ? WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER
+                        : WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS);
+}
+
 static int web_attach_context(WebCtx *ctx, XWError *err) {
   WebKitWebsiteDataManager *man;
   web_pin_gst_env();
@@ -2157,6 +2148,7 @@ static int web_attach_context(WebCtx *ctx, XWError *err) {
     webkit_settings_set_allow_file_access_from_file_urls(st, TRUE);
     webkit_settings_set_allow_universal_access_from_file_urls(st, TRUE);
   }
+  web_apply_accel_policy(ctx);
   g_signal_connect(ctx->view, "context-menu",
                    G_CALLBACK(web_block_context_menu), NULL);
   g_signal_connect(ctx->view, "load-changed",
@@ -2335,6 +2327,7 @@ static int web_init(XWBackend *b, XWWindow *win, const XWBackendOpt *opt, XWErro
                          ? 1
                          : 0;
   ctx->fps = opt->fps;
+  ctx->no_accel = opt->no_accel;
   ctx->path = strdup(opt->path);
   if (!ctx->path) {
     XW_ERROR_SET(err, 1, "out of memory");
@@ -2469,6 +2462,9 @@ static int web_reload(XWBackend *b, const XWBackendOpt *opt, XWError *err) {
   int same;
   if (!ctx)
     return -1;
+  /* --no-accel is a view-level setting: toggling it needs a fresh view, so
+   * treat an accel-only change like a different wallpaper. */
+  int accel_changed = ctx->no_accel != opt->no_accel;
   snprintf(old_root, sizeof(old_root), "%s", ctx->root_dir);
   old_path = ctx->path;
   web_cache_key(old_root, old_path, old_key, sizeof(old_key));
@@ -2494,11 +2490,12 @@ static int web_reload(XWBackend *b, const XWBackendOpt *opt, XWError *err) {
     web_disk_save(ctx, new_key);
   }
   ctx->fps = opt->fps;
+  ctx->no_accel = opt->no_accel;
   free(ctx->path);
   ctx->path = strdup(opt->path);
   if (!ctx->path)
     return -1;
-  if (same)
+  if (same && !accel_changed)
     return web_start(b);
   web_detach_context(ctx);
   ctx->media_want = 0;
@@ -2696,6 +2693,7 @@ static int web_init_wl(XWBackend *b, XWWlWindow *win,
                          ? 1
                          : 0;
   ctx->fps = opt->fps;
+  ctx->no_accel = opt->no_accel;
   ctx->path = strdup(opt->path);
   if (!ctx->path) {
     XW_ERROR_SET(err, 1, "out of memory");

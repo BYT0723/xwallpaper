@@ -110,41 +110,57 @@ static void test_context_menu_blocked(void) {
   xw_x11_destroy_window(win);
 }
 
-/* A stale composited frame used to flash back on the 2.54 Skia compositor, so
- * the backend pins the legacy compositor for that series (see the comment on
- * xw_web_pin_compositor_env). Before the pin the variable is absent and this
- * test fails. */
-static void test_web_compositor_env_pinned(void) {
-  TEST_BEGIN("web backend avoids the 2.54 Skia compositor stale-frame bug");
+/* --no-accel exists because WebKitGTK 2.54's Skia compositor can re-present a
+ * stale frame around CSS transitions (bugs.webkit.org 326841 / 327524). The
+ * flag turns compositing off for that view, which removes the compositor
+ * animations and lets the software path paint blend modes correctly; the
+ * default stays ON_DEMAND so unrelated wallpapers keep the Skia path. */
+static void test_web_no_accel_policy(void) {
+  TEST_BEGIN("web --no-accel sets the hardware acceleration policy");
 
-  unsetenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
-  xw_web_pin_compositor_env(2, 54);
-  const char *v = getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
-  TEST_CHECK(v != NULL && strcmp(v, "0") == 0);
+  for (int want = 1; want >= 0; want--) {
+    XWError err;
+    memset(&err, 0, sizeof(err));
+    Display *dpy = xw_x11_open_display(&err);
+    TEST_CHECK(dpy != NULL);
+    if (!dpy)
+      return;
 
-  /* other series keep the default compositor */
-  unsetenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
-  xw_web_pin_compositor_env(2, 56);
-  TEST_CHECK(getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION") == NULL);
-  xw_web_pin_compositor_env(2, 52);
-  TEST_CHECK(getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION") == NULL);
+    XWConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.target = XW_TARGET_GEOM;
+    cfg.have_geom = 1;
+    snprintf(cfg.name, sizeof(cfg.name), "webaccel%d", want);
+    cfg.geom_x = 0; cfg.geom_y = 0; cfg.geom_w = 400; cfg.geom_h = 300;
 
-  /* an explicit choice wins, including opting back into Skia */
-  unsetenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
-  setenv("WEBKIT_USE_SKIA_FOR_COMPOSITION", "1", 1);
-  xw_web_pin_compositor_env(2, 54);
-  v = getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
-  TEST_CHECK(v != NULL && strcmp(v, "1") == 0);
+    XWWindow *win = xw_x11_create_window(dpy, &cfg, 0, 0, 400, 300, &err);
+    TEST_CHECK(win != NULL);
+    if (!win)
+      return;
 
-  /* an empty value is unset, like the other env pins */
-  setenv("WEBKIT_USE_SKIA_FOR_COMPOSITION", "", 1);
-  xw_web_pin_compositor_env(2, 54);
-  v = getenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
-  TEST_CHECK(v != NULL && strcmp(v, "0") == 0);
+    XWBackendOpt opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.type = XW_BACKEND_WEB;
+    opt.path = "tests/data/webdir";
+    opt.no_accel = want;
 
-  /* leave the daemon-style value for the tests that follow */
-  unsetenv("WEBKIT_USE_SKIA_FOR_COMPOSITION");
-  xw_web_pin_compositor_env(2, 54);
+    XWBackend *tmpl = xw_web_backend_new();
+    XWBackend backend = *tmpl;
+    TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
+
+    GtkWidget *view = find_web_view();
+    TEST_CHECK(view != NULL);
+    if (view) {
+      WebKitSettings *st = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(view));
+      WebKitHardwareAccelerationPolicy policy =
+          webkit_settings_get_hardware_acceleration_policy(st);
+      TEST_CHECK_EQ_INT(policy, want ? WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER
+                                     : WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS);
+    }
+
+    backend.destroy(&backend);
+    xw_x11_destroy_window(win);
+  }
 }
 
 /* Legacy playbin's on-disk buffering (downloadbuffer) deadlocks on
@@ -2065,7 +2081,7 @@ static void test_we_dir_fetchall_before_load(void) {
 
 int main(void) {
   TEST_SUITE("web backend (Xvfb)");
-  test_web_compositor_env_pinned();
+  test_web_no_accel_policy();
   test_web_gst_playbin3_pinned();
   test_web_paints();
   test_web_unity_wasm_headers();

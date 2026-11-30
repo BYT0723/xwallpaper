@@ -59,6 +59,7 @@ typedef struct XWWlWindow {
   int scale_mode;
   double opacity;
   int below, sticky, skip_taskbar, skip_pager, no_focus;
+  int no_accel;
   char keybinds[1024];
   char audio_client_name[64];
 

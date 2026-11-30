@@ -72,6 +72,7 @@ typedef struct XWWindowInfo {
   int scale_mode;
   double opacity;
   int below, sticky, skip_taskbar, skip_pager, no_focus;
+  int no_accel;
   const char *keybinds;
   const char *audio_client_name;
 } XWWindowInfo;

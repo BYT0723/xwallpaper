@@ -154,6 +154,30 @@ static void test_encode_set_video_fps(void) {
 }
 
 
+static void test_encode_set_no_accel(void) {
+  TEST_BEGIN("set --no-accel encodes no_accel=1; default omits it");
+  reset();
+  cfg.command = XW_CMD_SET;
+  cfg.target = XW_TARGET_PRIMARY;
+  snprintf(cfg.path, sizeof(cfg.path), "page.html");
+  cfg.backend_explicit = XW_BACKEND_WEB;
+  cfg.no_accel = 1;
+
+  char msg[XW_MSG_MAX];
+  int n = xw_proto_encode_set(&cfg, msg, sizeof(msg));
+  TEST_CHECK(n > 0);
+  TEST_CHECK(has_field(msg, n, "no_accel=1"));
+
+  reset();
+  cfg.command = XW_CMD_SET;
+  cfg.target = XW_TARGET_PRIMARY;
+  snprintf(cfg.path, sizeof(cfg.path), "page.html");
+  cfg.backend_explicit = XW_BACKEND_WEB;
+  n = xw_proto_encode_set(&cfg, msg, sizeof(msg));
+  TEST_CHECK(n > 0);
+  TEST_CHECK(!has_field(msg, n, "no_accel="));
+}
+
 static void test_encode_set_geom(void) {
   TEST_BEGIN("set -g encodes geometry");
   reset();
@@ -480,6 +504,7 @@ int main(void) {
   test_encode_control();
   test_encode_set_rotate_default_omitted();
   test_encode_set_video_fps();
+  test_encode_set_no_accel();
   test_encode_set_audio_client_name();
   test_client_roundtrip();
   test_client_error_text();
