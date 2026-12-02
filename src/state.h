@@ -17,7 +17,8 @@
  *   - path:     壁纸文件路径
  *   - rotation: 视频旋转角度 0/90/180/270
  *   - geom:     WxH+X+Y, 或 '-' 表示 name 是 xrandr output (恢复时重解析几何)
- *   - keep:     0 = 当前窗口 (daemon 启动时恢复);
+ *   - keep:     0 = 当前窗口 (daemon 启动时恢复; 真实输出离场后也保留,
+ *               重新出现时由 reconfigure 自动恢复);
  *               1 = last 保留 (clear --keep 后窗口已清, 由 restore 命令恢复)
  *   - 之后是 backend flags (fps/mute/volume/scale/hints/keybinds/audio 等),
  *     restore 时原样重建。旧 6 字段行 (无这些列) 仍可解析:
@@ -83,6 +84,11 @@ int xw_state_load(const char *path, XWStateEntry *entries, int max, int *count);
 
 /* 按 name upsert 一条状态 (替换同名或追加), 原子写。返回 0 成功, -1 失败。 */
 int xw_state_upsert(const char *path, const XWStateEntry *e);
+
+/* 删除 keep=0 条目: name 非 NULL 时只删该 name, NULL 删除全部;
+ * keep=1 的 last 记忆永不删除。文件缺失或无需改动时为 no-op。
+ * 返回 0 成功, -1 失败。 */
+int xw_state_drop_current(const char *path, const char *name);
 
 /* mute 的有效值: 哨兵 -1 (旧行缺失) 规范化为 video→1 / 其它→0, 否则原值。
  * format 落盘与 restore 回填共用, 保证"旧行该怎样"只有一个定义。 */

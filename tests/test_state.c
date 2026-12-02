@@ -391,6 +391,77 @@ static void test_clear_file(void) {
   unlink(path);
 }
 
+static void test_drop_current(void) {
+  TEST_BEGIN("drop_current removes keep=0 entries and keeps keep=1");
+  char path[] = "/tmp/xw_state_drop_XXXXXX";
+  int fd = mkstemp(path);
+  TEST_CHECK(fd >= 0);
+  close(fd);
+  unlink(path);
+
+  XWStateEntry e[3];
+  memset(e, 0, sizeof(e));
+  for (int i = 0; i < 3; i++) {
+    e[i].type = XW_BACKEND_IMAGE;
+    snprintf(e[i].path, sizeof(e[i].path), "/a/b.png");
+    e[i].have_geom = 0;
+    e[i].volume = 100.0;
+    e[i].scale_mode = XW_SCALE_FILL;
+    e[i].opacity = 1.0;
+  }
+  snprintf(e[0].name, sizeof(e[0].name), "DP-1");
+  e[0].keep = 0;
+  snprintf(e[1].name, sizeof(e[1].name), "HDMI-1");
+  e[1].keep = 1;
+  snprintf(e[2].name, sizeof(e[2].name), "DP-2");
+  e[2].keep = 0;
+  TEST_CHECK_EQ_INT(xw_state_save(path, e, 3), 0);
+
+  TEST_CHECK_EQ_INT(xw_state_drop_current(path, "DP-1"), 0);
+  XWStateEntry out[4];
+  int count = 0;
+  TEST_CHECK_EQ_INT(xw_state_load(path, out, 4, &count), 0);
+  TEST_CHECK_EQ_INT(count, 2);
+  TEST_CHECK_EQ_STR(out[0].name, "HDMI-1");
+  TEST_CHECK_EQ_INT(out[0].keep, 1);
+  TEST_CHECK_EQ_STR(out[1].name, "DP-2");
+
+  TEST_BEGIN("drop_current with NULL removes every keep=0 entry");
+  TEST_CHECK_EQ_INT(xw_state_drop_current(path, NULL), 0);
+  count = 0;
+  TEST_CHECK_EQ_INT(xw_state_load(path, out, 4, &count), 0);
+  TEST_CHECK_EQ_INT(count, 1);
+  TEST_CHECK_EQ_STR(out[0].name, "HDMI-1");
+  TEST_CHECK_EQ_INT(out[0].keep, 1);
+
+  TEST_BEGIN("drop_current keeps a keep=1 memory with the same name");
+  XWStateEntry dup[2];
+  memset(dup, 0, sizeof(dup));
+  for (int i = 0; i < 2; i++) {
+    dup[i].type = XW_BACKEND_IMAGE;
+    snprintf(dup[i].path, sizeof(dup[i].path), "/a/b.png");
+    dup[i].have_geom = 0;
+    dup[i].volume = 100.0;
+    dup[i].scale_mode = XW_SCALE_FILL;
+    dup[i].opacity = 1.0;
+    snprintf(dup[i].name, sizeof(dup[i].name), "eDP-1");
+  }
+  dup[0].keep = 0;
+  dup[1].keep = 1;
+  TEST_CHECK_EQ_INT(xw_state_save(path, dup, 2), 0);
+  TEST_CHECK_EQ_INT(xw_state_drop_current(path, "eDP-1"), 0);
+  count = 0;
+  TEST_CHECK_EQ_INT(xw_state_load(path, out, 4, &count), 0);
+  TEST_CHECK_EQ_INT(count, 1);
+  TEST_CHECK_EQ_STR(out[0].name, "eDP-1");
+  TEST_CHECK_EQ_INT(out[0].keep, 1);
+
+  TEST_BEGIN("drop_current on a missing file is a no-op");
+  unlink(path);
+  TEST_CHECK_EQ_INT(xw_state_drop_current(path, NULL), 0);
+  TEST_CHECK_EQ_INT(xw_state_drop_current(path, "DP-1"), 0);
+}
+
 int main(void) {
   TEST_SUITE("state");
   test_path_xdg();
@@ -412,5 +483,6 @@ int main(void) {
   test_load_missing();
   test_upsert();
   test_clear_file();
+  test_drop_current();
   TEST_SUMMARY();
 }

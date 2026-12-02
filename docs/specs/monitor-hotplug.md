@@ -12,8 +12,9 @@ primary 切换) 时，`xwallpaperd` 无需重启自动贴合新布局。
 - 作为 `-g … --name <…>` 窗口 (Screen 全屏 / `grp_*` 组并集) 用户，
   布局变化时 Screen 自动贴合新全屏包围盒，`grp_*` 保持不动，
   野名 (如历史遗留的 screen/landscape) 被清理，避免画面混乱。
-- 作为 `clear --keep` 留过 last 的用户，重插显示器后 daemon 自动恢复该屏的
-  last 壁纸 (仅 `keep=1` 记忆；无记忆的新屏保持空白，不自动建窗口)。
+- 作为普通 `set` 或 `clear --keep` 的用户，输出关闭/断开后再出现时 daemon
+  自动恢复该屏上次的壁纸（`keep=0` 输出记忆与 `keep=1` last 都算）；
+  从未设置过的输出保持空白，不自动建窗口。
 
 非目标: Wayland (wlr-layer-shell 由 compositor 重排，本次不动)。
 
@@ -36,7 +37,7 @@ Manual smoke (live X):
   ./xwallpaperd &
   ./xwallpaper set -m DP-1 tests/data/red.png
   xrandr --output DP-1 --off          # 期望: DP-1 窗口自动销毁
-  xrandr --output DP-1 --auto         # 期望: 仍无窗口 (不自动建)，手动 set 恢复
+  xrandr --output DP-1 --auto         # 期望: state 有记忆则自动恢复上次壁纸
   xrandr --output DP-1 --mode 1920x1080 --pos 1920x0
                                      # 期望: 已有窗口 XMoveResize 到新 rect 并重绘
 ```
@@ -87,7 +88,7 @@ int xw_app_reconfigure(XWApp *app, XWError *err) {
 
 - 单元 (`make test`，无 X)：把 reconcile 提成纯函数
   `xw_reconcile(old_wins, new_outputs) -> {move, destroy}`，断言：
-  位移/缩放/断开/新增(忽略)/`-g` 全清 / primary 切换改名义。
+  位移/缩放/断开/新增(有记忆恢复、无记忆忽略)/`-g` 全清 / primary 切换改名义。
 - 集成 (`make test-xvfb`)：Xvfb 下起 daemon + image 壁纸，
   发合成 `RRScreenChangeNotify` / 调 `XRRSetCrtcConfig` 改几何，
   断言窗口几何跟随、`--list` 一致、无 crash。
@@ -102,7 +103,7 @@ int xw_app_reconfigure(XWApp *app, XWError *err) {
 - Ask first: 新增 `xwallpaper refresh` 手动命令 (本次默认不加，如自动监听在某些 WM 不可靠再补)；
   改动 Wayland 路径；新依赖。
 - Never: CLI 链 webkit2gtk/mpv/imlib2；fork 外部 player；对 root 做 XGrab；
-  无记忆的新输出自动建窗口 (有 keep=1 last 的自动恢复，无记忆的保持空白)。
+  无 state 记忆的新输出自动建窗口 (有 keep=0/1 记忆的自动恢复，无记忆的保持空白)。
 
 ## Success Criteria
 
@@ -110,8 +111,9 @@ int xw_app_reconfigure(XWApp *app, XWError *err) {
    video 继续播 (无黑屏)，web/scene 无错位拉伸。
 2. 输出断开：该输出窗口被销毁，`--list` 不再含它，daemon 不退出；
    其它屏壁纸不受影响。
-3. 输出新增：无 `keep=1` 记忆时不自动建窗口，已有窗口不动；
-   有记忆时自动恢复该屏的 last。
+3. 输出新增：无 state 记忆时不自动建窗口，已有窗口不动；
+   有 `keep=0` 输出记忆或 `keep=1` last 时自动恢复该屏的上次壁纸。
+   `keep=0` 记忆在输出离场后保留，显式 `clear` 才删除。
 4. `-g` 窗口：`Screen` 自动贴合新全屏包围盒；`grp_*` 保持不动；
    野名 (如历史遗留的 screen/landscape) 被删除。
 5. burst 操作 (一次接多台/连续 xrandr) 只触发一次有效重排，无闪烁循环。

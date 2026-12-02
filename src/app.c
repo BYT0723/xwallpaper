@@ -739,9 +739,21 @@ int xw_app_set(XWApp *app, const XWConfig *cfg, XWError *err) {
   return 0;
 }
 
+/* Platform state path (defined below with the other state helpers). */
+static int app_state_path(XWApp *app, char *out, size_t n);
+
+/* 显式 clear 才算遗忘: 删除目标的 keep=0 记忆, keep=1 的 last 保留 */
+static void forget_current_state(XWApp *app, const char *name) {
+  char path[1024];
+  if (app_state_path(app, path, sizeof(path)) == 0)
+    xw_state_drop_current(path, name);
+}
+
 int xw_app_clear(XWApp *app, const XWConfig *cfg, XWError *err) {
   (void)err;
   if (cfg->target == XW_TARGET_ALL) {
+    if (!cfg->keep)
+      forget_current_state(app, NULL);
     xw_app_clear_all(app);
     return 0;
   }
@@ -758,6 +770,8 @@ int xw_app_clear(XWApp *app, const XWConfig *cfg, XWError *err) {
     else
       snprintf(key, sizeof(key), "%s", cfg->output);
   }
+  if (!cfg->keep)
+    forget_current_state(app, key);
   int idx = find_window_by_key(app, key);
   if (idx >= 0)
     remove_window(app, idx);
@@ -771,11 +785,8 @@ int xw_app_clear_all(XWApp *app) {
 }
 
 /* Rebuild one state entry as a live window (defined below, reused by
- * reconfigure to restore keep=1 lasts on newly-appeared outputs). */
+ * reconfigure to restore remembers on newly-appeared outputs). */
 static int restore_entry(XWApp *app, const XWStateEntry *e);
-
-/* Platform state path (defined below with the other state helpers). */
-static int app_state_path(XWApp *app, char *out, size_t n);
 
 /* Move/resize a window to the given rect, no-op when already there. */
 static void move_window_if_changed(XWApp *app, XWWindow *win,
@@ -845,8 +856,8 @@ int xw_app_reconfigure(XWApp *app, XWError *err) {
     }
     move_window_if_changed(app, win, x, y, w, h);
   }
-  /* 新出现的输出 (已连接但无活跃窗口): 有 keep=1 last 记忆则自动恢复
-   * (clear --keep 留下的); 无记忆保持空白, 不自动建窗口。 */
+  /* 新出现的输出 (已连接但无活跃窗口): 有 state 记忆则恢复 — 普通 set 的
+   * keep=0 与 clear --keep 的 keep=1 都算; 同名重复时 keep=1 优先。 */
   {
     char conn[32][XW_OUTPUT_NAME_LEN];
     int nconn = xw_x11_connected_outputs(app->dpy, conn, 32);
@@ -860,12 +871,19 @@ int xw_app_reconfigure(XWApp *app, XWError *err) {
       for (int j = 0; j < nconn; j++) {
         if (find_window_by_key(app, conn[j]) >= 0)
           continue;
+        int pick = -1;
         for (int k = 0; k < count; k++) {
-          if (entries[k].keep == 1 && strcmp(entries[k].name, conn[j]) == 0) {
-            restore_entry(app, &entries[k]);
+          if (strcmp(entries[k].name, conn[j]) != 0)
+            continue;
+          if (entries[k].keep) {
+            pick = k;
             break;
           }
+          if (pick < 0)
+            pick = k;
         }
+        if (pick >= 0)
+          restore_entry(app, &entries[pick]);
       }
     }
   }
@@ -950,6 +968,7 @@ int xw_app_window_info(XWApp *app, int i, XWWindowInfo *info) {
     info->output = win->output;
     info->path = win->path;
     info->rotation = win->rotation;
+    info->is_geometry = win->is_geometry;
     info->x = win->x;
     info->y = win->y;
     info->w = win->width;
@@ -977,6 +996,7 @@ int xw_app_window_info(XWApp *app, int i, XWWindowInfo *info) {
   info->output = win->output;
   info->path = win->path;
   info->rotation = win->rotation;
+  info->is_geometry = win->is_geometry;
   info->x = win->x;
   info->y = win->y;
   info->w = win->width;
@@ -1384,8 +1404,8 @@ static void entry_from_index(XWApp *app, XWStateEntry *e, int i, int keep) {
   e->type = wi.type;
   snprintf(e->path, sizeof(e->path), "%s", wi.path);
   e->rotation = wi.rotation;
-  /* 总是保存几何; 恢复时若 name 命中当前 output 则重解析 */
-  e->have_geom = 1;
+  /* output 条目写 '-' 并按名字重解析; -g 条目保留几何 */
+  e->have_geom = wi.is_geometry ? 1 : 0;
   e->x = wi.x;
   e->y = wi.y;
   e->w = wi.w;
@@ -1425,20 +1445,35 @@ int xw_app_save_state(XWApp *app) {
   if (app_state_path(app, path, sizeof(path)) != 0)
     return -1;
 
-  /* keep=1 且无活跃窗口的旧条目 (clear --keep 保留的 last) 继续保留 */
+  /* 无活跃窗口的旧条目: keep=1 last 始终保留; keep=0 只有真实输出
+   * (have_geom=0) 才作为跨热插拔记忆保留, -g 野名仍按旧规则丢弃。 */
   XWStateEntry old[XW_STATE_MAX_ENTRIES];
   int on = 0;
   xw_state_load(path, old, XW_STATE_MAX_ENTRIES, &on);
 
   XWStateEntry out[XW_STATE_MAX_ENTRIES];
   int n = 0;
-  for (int i = 0; i < on && n < XW_STATE_MAX_ENTRIES; i++) {
-    if (old[i].keep && find_window_by_key(app, old[i].name) < 0)
-      out[n++] = old[i];
-  }
   for (int i = 0; i < app->nwins && n < XW_STATE_MAX_ENTRIES; i++) {
     entry_from_index(app, &out[n], i, 0);
     n++;
+  }
+  for (int i = 0; i < on && n < XW_STATE_MAX_ENTRIES; i++) {
+    if (find_window_by_key(app, old[i].name) >= 0)
+      continue;
+    if (!old[i].keep && old[i].have_geom)
+      continue;
+    int dup = -1;
+    for (int j = 0; j < n; j++)
+      if (strcmp(out[j].name, old[i].name) == 0) {
+        dup = j;
+        break;
+      }
+    if (dup >= 0) {
+      if (old[i].keep)
+        out[dup] = old[i];
+      continue;
+    }
+    out[n++] = old[i];
   }
   return xw_state_save(path, out, n);
 }

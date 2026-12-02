@@ -281,6 +281,24 @@ int xw_state_load(const char *path, XWStateEntry *entries, int max, int *count) 
   return 0;
 }
 
+int xw_state_drop_current(const char *path, const char *name) {
+  XWStateEntry entries[XW_STATE_MAX_ENTRIES];
+  int count = 0;
+  if (xw_state_load(path, entries, XW_STATE_MAX_ENTRIES, &count) != 0)
+    return -1;
+
+  int n = 0;
+  for (int i = 0; i < count; i++) {
+    int drop = !entries[i].keep &&
+               (!name || strcmp(entries[i].name, name) == 0);
+    if (!drop)
+      entries[n++] = entries[i];
+  }
+  if (n == count)
+    return 0;
+  return xw_state_save(path, entries, n);
+}
+
 int xw_state_upsert(const char *path, const XWStateEntry *e) {
   XWStateEntry entries[XW_STATE_MAX_ENTRIES];
   int count = 0;

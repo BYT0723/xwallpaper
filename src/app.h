@@ -63,6 +63,7 @@ typedef struct XWWindowInfo {
   const char *output;   /* output name, "" if geometry-only */
   const char *path;
   int rotation;
+  int is_geometry;      /* 1 = -g window (no xrandr output), 0 = output-bound */
   int x, y;
   unsigned int w, h;
   /* backend flags (mirrors XWWlWindow/XWWindow; persisted to state) */
@@ -136,8 +137,9 @@ void xw_app_dpms_poll(XWApp *app);
  *  Persistent state (per-name latest wallpaper)
  * ------------------------------------------------------------------ */
 
-/* Snapshot current windows + retained last entries to the state file.
- * The daemon calls this after every set/clear. Returns 0 or -1. */
+/* Snapshot current windows + retained entries to the state file. Retains
+ * keep=1 lasts and keep=0 output memories whose output is currently absent.
+ * The daemon calls this after every set/clear/reconfigure. Returns 0 or -1. */
 int xw_app_save_state(XWApp *app);
 
 /* Persist the window `name` as a kept (keep=1) entry so a later `restore`
@@ -158,7 +160,8 @@ int xw_app_restore_startup(XWApp *app);
 /* Number of non-kept state entries that are not yet live windows.
  * >0 after a failed startup restore (e.g. video backend init failed
  * because the GPU/GL stack wasn't ready yet); the daemon retries
- * xw_app_restore_startup until this reaches 0. */
+ * xw_app_restore_startup during its bounded startup window. Offline-output
+ * memories also count, but restore_entry skips them until they appear. */
 int xw_app_restore_pending(XWApp *app);
 
 /* Startup self-heal: call every backend's retry() hook. Video backends
