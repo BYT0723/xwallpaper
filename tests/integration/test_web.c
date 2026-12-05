@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <glib.h>
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
@@ -32,6 +35,20 @@ static void isolate_props_state(void) {
   (void)system(cmd);
   setenv("XDG_STATE_HOME", dir, 1);
   xw_web_cache_clear_for_tests();
+}
+
+/* Integration runs used to write WebKit storage into the real
+ * ~/.local/share/xwallpaper: isolate it once, before any test asks GLib for
+ * the user dirs (g_get_user_data_dir caches the value). */
+static void isolate_web_user_dirs(void) {
+  char dir[256], data[300], cache[300];
+  snprintf(dir, sizeof(dir), "/tmp/opencode/xw-integ-user-%d", (int)getpid());
+  snprintf(data, sizeof(data), "%s/data", dir);
+  snprintf(cache, sizeof(cache), "%s/cache", dir);
+  g_mkdir_with_parents(data, 0700);
+  g_mkdir_with_parents(cache, 0700);
+  setenv("XDG_DATA_HOME", data, 1);
+  setenv("XDG_CACHE_HOME", cache, 1);
 }
 
 static GtkWidget *find_web_view(void) {
@@ -1421,6 +1438,158 @@ static void test_web_http_port_stable(void) {
   xw_x11_destroy_window(win);
 }
 
+static int port_in_ephemeral_range(int port) {
+  FILE *f;
+  int lo = 32768, hi = 60999;
+  f = fopen("/proc/sys/net/ipv4/ip_local_port_range", "r");
+  if (f) {
+    if (fscanf(f, "%d %d", &lo, &hi) != 2) {
+      lo = 32768;
+      hi = 60999;
+    }
+    fclose(f);
+  }
+  return port >= lo && port <= hi;
+}
+
+/* Hold a loopback port so a daemon restart cannot rebind its saved origin,
+ * the way an unrelated process (or a kernel-picked outbound connection) can. */
+static int hold_port(int port) {
+  int fd;
+  int one = 1;
+  struct sockaddr_in a;
+  if (port <= 0)
+    return -1;
+  fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    return -1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_port = htons((uint16_t)port);
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0 ||
+      listen(fd, 1) != 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+/* WebKit storage is per origin, and the origin contains the loopback port.
+ * If that port is taken on restart the daemon must move to a new stable
+ * port *and* carry the old origin's localStorage across, or the wallpaper
+ * silently resets. */
+static void test_web_storage_survives_port_conflict(void) {
+  TEST_BEGIN("web storage migrates when the saved port is taken");
+  XWError err;
+  memset(&err, 0, sizeof(err));
+  isolate_props_state();
+  Display *dpy = xw_x11_open_display(&err);
+  TEST_CHECK(dpy != NULL);
+  if (!dpy)
+    return;
+
+  /* Each run starts from a clean per-wallpaper data dir. */
+  char *root = realpath("tests/data/weorigin", NULL);
+  TEST_CHECK(root != NULL);
+  if (!root)
+    return;
+  char *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA256, root, -1);
+  char *datadir = g_build_filename(g_get_user_data_dir(), "xwallpaper",
+                                   "web", sum, NULL);
+  g_free(sum);
+  {
+    char cmd[1300];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", datadir);
+    (void)system(cmd);
+  }
+  g_free(datadir);
+  /* Skip the unrelated file:// -> http migration so the first load already
+   * speaks the http origin and the counter starts at 1. */
+  xw_props_migrated_set(root);
+  free(root);
+
+  XWConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.target = XW_TARGET_GEOM;
+  cfg.have_geom = 1;
+  snprintf(cfg.name, sizeof(cfg.name), "weorigin");
+  cfg.geom_x = 0; cfg.geom_y = 0; cfg.geom_w = 400; cfg.geom_h = 300;
+
+  XWWindow *win = xw_x11_create_window(dpy, &cfg, 0, 0, 400, 300, &err);
+  TEST_CHECK(win != NULL);
+  if (!win)
+    return;
+
+  XWBackendOpt opt;
+  memset(&opt, 0, sizeof(opt));
+  opt.type = XW_BACKEND_WEB;
+  opt.path = "tests/data/weorigin";
+
+  XWBackend *tmpl = xw_web_backend_new();
+  XWBackend backend = *tmpl;
+  int p1 = -1, p2 = -1, held = -1;
+  TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
+  TEST_CHECK_EQ_INT(backend.start(&backend), 0);
+  pump_gtk(dpy, 4);
+  GtkWidget *view = find_web_view();
+  TEST_CHECK(view != NULL);
+  if (view)
+    p1 = uri_port(webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view)));
+  TEST_CHECK(p1 > 0);
+  TEST_CHECK(!port_in_ephemeral_range(p1));
+  if (view) {
+    char *v = run_js_sync(view, "localStorage.getItem('xw-persist')");
+    TEST_CHECK_EQ_STR(v ? v : "(null)", "1");
+    g_free(v);
+  }
+  backend.destroy(&backend);
+
+  held = hold_port(p1);
+  TEST_CHECK(held >= 0);
+
+  memset(&backend, 0, sizeof(backend));
+  backend = *tmpl;
+  memset(&err, 0, sizeof(err));
+  TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
+  TEST_CHECK_EQ_INT(backend.start(&backend), 0);
+  pump_gtk(dpy, 4);
+  view = find_web_view();
+  TEST_CHECK(view != NULL);
+  if (view)
+    p2 = uri_port(webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view)));
+  TEST_CHECK(p2 > 0 && p2 != p1);
+  TEST_CHECK(!port_in_ephemeral_range(p2));
+
+  if (view) {
+    char *v = NULL;
+    for (int i = 0; i < 20; i++) {
+      pump_gtk(dpy, 1);
+      v = run_js_sync(view, "localStorage.getItem('xw-persist')");
+      if (v && strcmp(v, "2") == 0)
+        break;
+      g_free(v);
+      v = NULL;
+    }
+    TEST_CHECK_EQ_STR(v ? v : "(null)", "2");
+    g_free(v);
+
+    /* Stored WE alias URLs point at the old origin; migration must retarget
+     * them or a saved background image stays broken. */
+    char want[64];
+    snprintf(want, sizeof(want), "127.0.0.1:%d/", p2);
+    v = run_js_sync(view, "localStorage.getItem('xw-url')");
+    TEST_CHECK(v != NULL && strstr(v, want) != NULL);
+    g_free(v);
+  }
+
+  backend.destroy(&backend);
+  if (held >= 0)
+    close(held);
+  xw_x11_destroy_window(win);
+}
+
 /* One-shot file:// -> http localStorage migration: file-era keys seeded
  * over file:// must show up in the http page after start, exactly once. */
 static const char *web_title_of(GtkWidget *view) {
@@ -2152,6 +2321,7 @@ static void test_we_dir_fetchall_before_load(void) {
 }
 
 int main(void) {
+  isolate_web_user_dirs();
   TEST_SUITE("web backend (Xvfb)");
   test_web_no_accel_policy();
   test_web_gst_playbin3_pinned();
@@ -2159,6 +2329,7 @@ int main(void) {
   test_web_unity_wasm_headers();
   test_web_file_prop_aliased();
   test_web_http_port_stable();
+  test_web_storage_survives_port_conflict();
   test_web_migrate_file_storage();
   test_web_media_autoplay();
   test_web_view_mute_follows_ctl();

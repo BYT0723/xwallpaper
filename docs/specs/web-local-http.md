@@ -67,9 +67,12 @@ tests/integration/test_web.c → 加用例：URI 以 `http://127.0.0.1/` 开头�
   文件，最多 64 个，随壁纸释放）；存储/`list` 保持用户原始值；相对路径
   与 http(s) 值直通（相对文档 URL 解析，本来就可用）。
 - 稳定源：每壁纸的端口存 sidecar（`props/<sha>.port`，0600，原子写），
-  重启复用，被占则回退临时端口且不覆盖旧映射；SO_REUSEADDR 保证
-  TIME_WAIT 下仍能 rebind。WebKit 存储（Cache/IndexedDB/localStorage）
-  从此跨重启有效。
+  重启复用；SO_REUSEADDR 保证 TIME_WAIT 下仍能 rebind。被占时回退到
+  **内核临时端口范围之外**的确定性区间（按壁纸 root 哈希播种，避免内核把
+  出站连接分到保存端口后又静默换源），并把旧 origin 的 localStorage
+  （含 WAL）搬到新 origin、改写页面里存的 `127.0.0.1:<旧端口>` 别名 URL，
+  然后固化新端口。sidecar 丢失时按数据目录里最新的旧 origin 迁移。
+  WebKit 存储（Cache/IndexedDB/localStorage）从此跨重启有效。
 - 一次性 file→http 迁移：file 时代的 localStorage 以 `file://` 源键存于
   同数据目录，切 http 后不可见。marker（`props/<sha>.migrated`）守卫，
   每壁纸只跑一次：file 载入口→dump→http 载入→写回→reload 一次让页面

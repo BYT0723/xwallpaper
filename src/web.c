@@ -60,6 +60,9 @@ typedef struct {
                         * 1 file dump pending, 2 http restore pending,
                         * 3 post-restore reload */
   char *mig_json;      /* dumped file-origin localStorage (stage 2) */
+  int origin_from_port; /* old loopback origin carried over this start */
+  int origin_to_port;   /* current loopback origin (URL rewrite target) */
+  int origin_rewrite_added; /* document-start port rewrite script installed */
   int want_audio;      /* page called wallpaperRegisterAudioListener */
   unsigned media_want; /* bit per wallpaperRegisterMedia*Listener kind */
   uint64_t media_seen[XW_MEDIA_KINDS];
@@ -1657,19 +1660,170 @@ static void web_apply_wallpaper_policy(WebKitWebView *view, WebCtx *ctx) {
                    G_CALLBACK(web_random_message_cb), ctx);
 }
 
+/* Per-wallpaper data dir: ~/.local/share/xwallpaper/web/<sha256 of root or
+ * URL>. Same-wallpaper runs share it; different wallpapers never do. */
+static char *web_user_subdir(const WebCtx *ctx, const char *base) {
+  const char *key = ctx->root_dir[0] ? ctx->root_dir : ctx->path;
+  char *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA256,
+                                            key ? key : "", -1);
+  char *dir = g_build_filename(base, "xwallpaper", "web", sum, NULL);
+  g_free(sum);
+  return dir;
+}
+
+/* <data>/localstorage/http_127.0.0.1_<port>.localstorage[<-suffix>] */
+static char *web_origin_db(const char *dir, int port, const char *suffix) {
+  char name[96];
+  snprintf(name, sizeof(name), "localstorage/http_127.0.0.1_%d.localstorage%s",
+           port, suffix ? suffix : "");
+  return g_build_filename(dir, name, NULL);
+}
+
+static int web_copy_file(const char *src, const char *dst) {
+  GFile *s = g_file_new_for_path(src);
+  GFile *d;
+  char *tmp = g_strdup_printf("%s.tmp.%d", dst, (int)getpid());
+  GError *e = NULL;
+  int rc = -1;
+  d = g_file_new_for_path(tmp);
+  if (g_file_copy(s, d, G_FILE_COPY_OVERWRITE, NULL, NULL, NULL, &e)) {
+    chmod(tmp, 0600);
+    if (rename(tmp, dst) == 0)
+      rc = 0;
+  }
+  if (rc != 0)
+    unlink(tmp);
+  if (e)
+    g_error_free(e);
+  g_object_unref(s);
+  g_object_unref(d);
+  g_free(tmp);
+  return rc;
+}
+
+/* Newest flat localStorage origin in this wallpaper's data dir (0 when
+ * none). Used when the port sidecar was lost: the page's data is still
+ * there under the old origin and should not be abandoned. */
+static int web_newest_origin_port(const char *dir, int exclude) {
+  GDir *d;
+  const char *name;
+  char *ldir;
+  int best_port = 0;
+  gint64 best = 0;
+  if (!dir)
+    return 0;
+  ldir = g_build_filename(dir, "localstorage", NULL);
+  d = g_dir_open(ldir, 0, NULL);
+  if (!d) {
+    g_free(ldir);
+    return 0;
+  }
+  while ((name = g_dir_read_name(d)) != NULL) {
+    int port = 0;
+    struct stat st;
+    char *p;
+    if (sscanf(name, "http_127.0.0.1_%d.localstorage", &port) != 1 ||
+        port <= 0 || port == exclude)
+      continue;
+    p = g_build_filename(ldir, name, NULL);
+    if (stat(p, &st) == 0) {
+      gint64 m = st.st_mtime;
+      char *w = g_strdup_printf("%s-wal", p);
+      struct stat wst;
+      if (stat(w, &wst) == 0 && wst.st_mtime > m)
+        m = wst.st_mtime;
+      g_free(w);
+      if (m > best) {
+        best = m;
+        best_port = port;
+      }
+    }
+    g_free(p);
+  }
+  g_dir_close(d);
+  g_free(ldir);
+  return best_port;
+}
+
+/* WebKit keys storage by full origin, so a loopback port change hides all
+ * previous page data. When this start could not reuse the saved port, copy
+ * the flat localStorage database (and its WAL) to the new origin before the
+ * first load. The old file stays put as a backup. Returns 1 when copied. */
+static int web_migrate_origin_db(WebCtx *ctx, int from, int to) {
+  char *dir, *src, *dst, *wal_src;
+  int moved = 0;
+  if (!ctx || from <= 0 || to <= 0 || from == to)
+    return 0;
+  dir = web_user_subdir(ctx, g_get_user_data_dir());
+  if (!dir)
+    return 0;
+  src = web_origin_db(dir, from, NULL);
+  dst = web_origin_db(dir, to, NULL);
+  /* Existing data on the new origin wins: never clobber it. */
+  if (!g_file_test(dst, G_FILE_TEST_EXISTS) &&
+      g_file_test(src, G_FILE_TEST_EXISTS) &&
+      web_copy_file(src, dst) == 0) {
+    char *dst_wal = web_origin_db(dir, to, "-wal");
+    char *dst_shm = web_origin_db(dir, to, "-shm");
+    /* Uncheckpointed pages live in the WAL; carry it and drop the stale
+     * shared-memory file (SQLite rebuilds it for the copied database). */
+    unlink(dst_wal);
+    unlink(dst_shm);
+    wal_src = web_origin_db(dir, from, "-wal");
+    if (g_file_test(wal_src, G_FILE_TEST_EXISTS))
+      web_copy_file(wal_src, dst_wal);
+    g_free(wal_src);
+    g_free(dst_wal);
+    g_free(dst_shm);
+    moved = 1;
+  }
+  g_free(src);
+  g_free(dst);
+  g_free(dir);
+  return moved;
+}
+
+/* Rewrite stored WE alias URLs (http://127.0.0.1:<old>/_xw/file/N) to the
+ * origin this run actually bound, before any page script reads them. Chained
+ * port moves from older builds may have left more than one old port behind,
+ * so normalize every loopback port, not just the last one. */
+static void web_add_origin_rewrite(WebCtx *ctx, int from, int to) {
+  char *js;
+  WebKitUserContentManager *ucm;
+  WebKitUserScript *us;
+  if (!ctx || !ctx->view || from <= 0 || to <= 0 || from == to)
+    return;
+  js = g_strdup_printf(
+      "(function(){try{var re=/127\\.0\\.0\\.1:\\d+(?![0-9])/g;"
+      "for(var i=0;i<localStorage.length;i++){"
+      "var k=localStorage.key(i),v=localStorage.getItem(k);"
+      "if(typeof v==='string'&&v.indexOf('127.0.0.1:')>=0)"
+      "localStorage.setItem(k,v.replace(re,'127.0.0.1:%d'));}"
+      "}catch(e){}})();",
+      to);
+  if (!js)
+    return;
+  ucm = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(ctx->view));
+  if (ucm) {
+    us = webkit_user_script_new(js, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                                WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                                NULL, NULL);
+    if (us) {
+      webkit_user_content_manager_add_script(ucm, us);
+      webkit_user_script_unref(us);
+    }
+  }
+  g_free(js);
+  ctx->origin_rewrite_added = 1;
+}
+
 /* Per-wallpaper WebsiteDataManager: storage/cookies/cache land under
  * ~/.local/share|cache/xwallpaper/web/<sha256 of wallpaper root or URL>.
  * Same-wallpaper runs share settings (localStorage/IndexedDB survive daemon
  * restarts); different wallpapers never share. */
 static WebKitWebsiteDataManager *web_new_data_manager(WebCtx *ctx) {
-  const char *key = ctx->root_dir[0] ? ctx->root_dir : ctx->path;
-  char *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA256,
-                                            key ? key : "", -1);
-  char *data = g_build_filename(g_get_user_data_dir(), "xwallpaper",
-                                "web", sum, NULL);
-  char *cache = g_build_filename(g_get_user_cache_dir(), "xwallpaper",
-                                 "web", sum, NULL);
-  g_free(sum);
+  char *data = web_user_subdir(ctx, g_get_user_data_dir());
+  char *cache = web_user_subdir(ctx, g_get_user_cache_dir());
   g_mkdir_with_parents(data, 0700);
   g_mkdir_with_parents(cache, 0700);
   WebKitWebsiteDataManager *man = webkit_website_data_manager_new(
@@ -2262,6 +2416,9 @@ static void web_detach_context(WebCtx *ctx) {
     ctx->http = NULL;
   }
   web_mig_reset(ctx);
+  ctx->origin_from_port = 0;
+  ctx->origin_to_port = 0;
+  ctx->origin_rewrite_added = 0;
   ctx->want_audio = 0;
   ctx->has_audio = 0;
   ctx->crash_count = 0;
@@ -2375,19 +2532,37 @@ static int web_start(XWBackend *b) {
     if (!ctx->http) {
       /* Stable loopback origin: reuse the saved port so the wallpaper's
        * WebKit storage (Cache/IndexedDB/localStorage) survives daemon
-       * restarts instead of orphaning on every ephemeral port. Save only
-       * when stable (no mapping yet, or bound what was saved): a fallback
-       * instance must not clobber the holder's mapping. */
-      int pref = -1, actual;
+       * restarts. When that port is gone, move to the stable fallback and
+       * carry the old origin's storage over instead of silently orphaning
+       * it; then pin the new port so the next start reuses it. */
+      int pref = -1, actual, old = 0;
+      char *datadir = NULL;
       web_cache_key(ctx->root_dir, ctx->path, key, sizeof(key));
       pref = xw_props_port_load(key);
       ctx->http = xw_web_http_start(ctx->root_dir, pref, &herr);
       if (!ctx->http)
         return -1;
       actual = xw_web_http_port(ctx->http);
-      if (pref <= 0 || actual == pref)
+      if (actual > 0 && (pref <= 0 || actual != pref)) {
+        if (xw_props_migrated_done(key)) {
+          if (pref > 0) {
+            old = pref;
+          } else {
+            datadir = web_user_subdir(ctx, g_get_user_data_dir());
+            old = web_newest_origin_port(datadir, actual);
+          }
+          if (old > 0 && old != actual &&
+              web_migrate_origin_db(ctx, old, actual)) {
+            ctx->origin_from_port = old;
+            ctx->origin_to_port = actual;
+          }
+        }
         xw_props_port_save(key, actual);
+      }
+      g_free(datadir);
     }
+    if (!ctx->origin_rewrite_added && ctx->origin_from_port > 0)
+      web_add_origin_rewrite(ctx, ctx->origin_from_port, ctx->origin_to_port);
     web_cache_key(ctx->root_dir, ctx->path, key, sizeof(key));
     if (!xw_props_migrated_done(key)) {
       /* One-shot file:// -> http localStorage migration (Stage 1). */

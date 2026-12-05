@@ -700,12 +700,76 @@ static gboolean http_incoming(GSocketService *svc, GSocketConnection *conn,
   return TRUE;
 }
 
+/* The saved port is what keeps the page's origin (and WebKit storage)
+ * stable across restarts. When it cannot be bound, fall back inside a
+ * deterministic range below the kernel's ephemeral ports instead of letting
+ * the kernel choose one: an outbound connection can hold an ephemeral-range
+ * port at startup, and a random replacement silently moves the origin. */
+#define XW_HTTP_FALLBACK_PROBES 128
+
+static void http_stable_port_range(int *lo, int *hi) {
+  FILE *f;
+  int first = 32768;
+  *lo = 20000;
+  *hi = 29999;
+  f = fopen("/proc/sys/net/ipv4/ip_local_port_range", "r");
+  if (f) {
+    int last = 0;
+    if (fscanf(f, "%d %d", &first, &last) != 2 || first <= 1024)
+      first = 32768;
+    fclose(f);
+  }
+  *hi = first - 1;
+  *lo = *hi - 9999;
+  if (*lo < 1024)
+    *lo = 1024;
+  if (*hi < *lo) {
+    *lo = 20000;
+    *hi = 29999;
+  }
+}
+
+static guint32 http_port_hash(const char *s) {
+  guint32 h = 2166136261u;
+  while (s && *s) {
+    h ^= (guint8)*s++;
+    h *= 16777619u;
+  }
+  return h;
+}
+
+/* Bind the preferred port when it is usable, then probe a deterministic
+ * range seeded by the wallpaper root, and bind an ephemeral port only as a
+ * last resort. Returns 0 on success, -1 when nothing could be bound. */
+static int http_bind_loopback(GSocket *sock, GInetAddress *loop,
+                              const char *root, int want, GError **err) {
+  int lo, hi, span, base, probe;
+  int has_want = (want > 0 && want <= 65535) ? 1 : 0;
+  http_stable_port_range(&lo, &hi);
+  span = hi - lo + 1;
+  base = lo + (int)(http_port_hash(root) % (guint32)span);
+  for (probe = -has_want; probe < XW_HTTP_FALLBACK_PROBES; probe++) {
+    int port = probe < 0 ? want : lo + ((base - lo + probe) % span);
+    GSocketAddress *addr = g_inet_socket_address_new(loop, (guint16)port);
+    gboolean ok = g_socket_bind(sock, addr, TRUE, err);
+    g_object_unref(addr);
+    if (ok)
+      return 0;
+    g_clear_error(err);
+  }
+  {
+    GSocketAddress *addr = g_inet_socket_address_new(loop, 0);
+    gboolean ok = g_socket_bind(sock, addr, TRUE, err);
+    g_object_unref(addr);
+    return ok ? 0 : -1;
+  }
+}
+
 /* The service lives on its own thread with a private main context, so no
  * blocking socket work ever runs on the daemon's GTK main loop. */
 static gpointer http_server_thread(gpointer ud) {
   XWWebHttp *h = (XWWebHttp *)ud;
   GMainContext *mctx = g_main_context_new();
-  GSocketAddress *addr = NULL;
   GInetAddress *loop = NULL;
   GError *gerr = NULL;
   g_main_context_push_thread_default(mctx);
@@ -724,25 +788,9 @@ static gpointer http_server_thread(gpointer ud) {
       h->svc = NULL;
     } else {
       /* SO_REUSEADDR (via allow_reuse) so a restart rebinds its stable
-       * port despite TIME_WAIT leftovers; a taken preferred port falls
-       * back to ephemeral instead of failing. */
-      int try_port =
-          (h->preferred > 0 && h->preferred <= 65535) ? h->preferred : 0;
+       * port despite TIME_WAIT leftovers. */
       loop = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
-      for (;;) {
-        addr = g_inet_socket_address_new(loop, (guint16)try_port);
-        if (g_socket_bind(sock, addr, TRUE, &gerr))
-          break;
-        g_object_unref(addr);
-        addr = NULL;
-        if (try_port == 0)
-          break;
-        g_clear_error(&gerr);
-        try_port = 0;
-      }
-      g_object_unref(loop);
-      loop = NULL;
-      if (!addr) {
+      if (http_bind_loopback(sock, loop, h->root, h->preferred, &gerr) < 0) {
         pthread_mutex_lock(&h->lock);
         snprintf(h->fail, sizeof(h->fail), "bind 127.0.0.1 failed: %s",
                  gerr ? gerr->message : "?");
@@ -750,6 +798,11 @@ static gpointer http_server_thread(gpointer ud) {
         g_clear_error(&gerr);
         g_object_unref(h->svc);
         h->svc = NULL;
+      }
+      g_object_unref(loop);
+      loop = NULL;
+      if (!h->svc) {
+        /* already failed above */
       } else if (!g_socket_listen(sock, &gerr)) {
         pthread_mutex_lock(&h->lock);
         snprintf(h->fail, sizeof(h->fail), "listen failed: %s",
@@ -791,8 +844,6 @@ static gpointer http_server_thread(gpointer ud) {
     snprintf(h->fail, sizeof(h->fail), "service new failed");
     pthread_mutex_unlock(&h->lock);
   }
-  if (addr)
-    g_object_unref(addr);
   if (h->svc && g_atomic_int_get(&h->port) > 0) {
     g_signal_connect(h->svc, "incoming", G_CALLBACK(http_incoming), h);
     g_socket_service_start(h->svc);

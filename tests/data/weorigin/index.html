@@ -1,0 +1,21 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>INIT</title>
+</head>
+<body>
+<script>
+try {
+  var k = 'xw-persist';
+  var n = (parseInt(localStorage.getItem(k) || '0', 10) || 0) + 1;
+  localStorage.setItem(k, String(n));
+  if (n === 1)
+    localStorage.setItem('xw-url', 'http://127.0.0.1:' + location.port + '/_xw/file/0');
+  document.title = 'PERSIST=' + n;
+} catch (e) {
+  document.title = 'ERR=' + e;
+}
+</script>
+</body>
+</html>
