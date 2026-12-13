@@ -79,6 +79,14 @@ int xw_we_media_format_status(const XWMediaInfo *m, char *out, size_t n);
  * args. */
 int xw_we_media_parse_metadata(GVariant *metadata, XWMediaInfo *m);
 
+/* MPRIS players are not required to report Position when the track changes,
+ * so a different title/artist/album must restart the clock at zero instead of
+ * inheriting the previous song's elapsed time. Returns 1 and resets
+ * *base_position / *base_time_us when the track changed, 0 otherwise. */
+int xw_we_media_track_clock(double *base_position, int64_t *base_time_us,
+                            const XWMediaInfo *before,
+                            const XWMediaInfo *after, int64_t now);
+
 int xw_we_media_state_from_status(const char *s);
 int xw_we_media_pick(const XWMediaPick *p, int n);
 XWMediaArtKind xw_we_media_art_kind(const char *url);

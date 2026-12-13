@@ -310,6 +310,48 @@ static void test_art(void) {
   TEST_CHECK_EQ_STR(m.color_high, "");
 }
 
+static void test_track_clock(void) {
+  TEST_BEGIN("a track change restarts the media clock instead of carrying it");
+  XWMediaInfo before, after;
+  double pos = 190.0;
+  int64_t at = 1000;
+
+  memset(&before, 0, sizeof(before));
+  snprintf(before.title, sizeof(before.title), "Song A");
+  snprintf(before.artist, sizeof(before.artist), "Artist A");
+  snprintf(before.album, sizeof(before.album), "Album A");
+  after = before;
+
+  TEST_CHECK_EQ_INT(xw_we_media_track_clock(&pos, &at, &before, &after, 5000),
+                    0);
+  TEST_CHECK(pos == 190.0);
+  TEST_CHECK_EQ_INT(at, 1000);
+
+  /* artwork or duration updates on the same track must not rewind the clock */
+  snprintf(after.art_url, sizeof(after.art_url), "file:///tmp/other.png");
+  after.duration = 240.0;
+  TEST_CHECK_EQ_INT(xw_we_media_track_clock(&pos, &at, &before, &after, 5000),
+                    0);
+  TEST_CHECK(pos == 190.0);
+
+  snprintf(after.title, sizeof(after.title), "Song B");
+  TEST_CHECK_EQ_INT(xw_we_media_track_clock(&pos, &at, &before, &after, 7000),
+                    1);
+  TEST_CHECK(pos == 0.0);
+  TEST_CHECK_EQ_INT(at, 7000);
+
+  pos = 33.0;
+  at = 0;
+  snprintf(after.title, sizeof(after.title), "Song A");
+  snprintf(after.artist, sizeof(after.artist), "Artist B");
+  TEST_CHECK_EQ_INT(xw_we_media_track_clock(&pos, &at, &before, &after, 9000),
+                    1);
+  TEST_CHECK(pos == 0.0);
+  TEST_CHECK_EQ_INT(at, 9000);
+
+  TEST_CHECK_EQ_INT(xw_we_media_track_clock(NULL, &at, &before, &after, 1), 0);
+}
+
 int main(void) {
   TEST_SUITE("we_media");
   test_json_escape();
@@ -317,5 +359,6 @@ int main(void) {
   test_parse_metadata();
   test_state_and_pick();
   test_art();
+  test_track_clock();
   TEST_SUMMARY();
 }

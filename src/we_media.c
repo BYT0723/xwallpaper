@@ -614,6 +614,20 @@ static int variant_to_seconds(GVariant *v, double *out) {
   return r;
 }
 
+int xw_we_media_track_clock(double *base_position, int64_t *base_time_us,
+                            const XWMediaInfo *before,
+                            const XWMediaInfo *after, int64_t now) {
+  if (!base_position || !base_time_us || !before || !after)
+    return 0;
+  if (strcmp(before->title, after->title) == 0 &&
+      strcmp(before->artist, after->artist) == 0 &&
+      strcmp(before->album, after->album) == 0)
+    return 0;
+  *base_position = 0.0;
+  *base_time_us = now;
+  return 1;
+}
+
 static double player_position(const XWMediaPlayer *p, int64_t now) {
   double pos;
   if (!p)
@@ -939,6 +953,7 @@ static void props_changed_cb(GDBusConnection *conn, const gchar *sender_name,
         }
       } else if (strcmp(key, "Metadata") == 0) {
         GVariant *meta = value;
+        XWMediaInfo before = p->info;
         int owned = 0;
         if (g_variant_is_of_type(meta, G_VARIANT_TYPE_VARIANT)) {
           meta = g_variant_get_variant(value);
@@ -947,6 +962,8 @@ static void props_changed_cb(GDBusConnection *conn, const gchar *sender_name,
         if (meta && g_variant_is_of_type(meta, G_VARIANT_TYPE("a{sv}"))) {
           xw_we_media_parse_metadata(meta, &p->info);
           player_update_thumb(p);
+          (void)xw_we_media_track_clock(&p->base_position, &p->base_time_us,
+                                        &before, &p->info, now);
         }
         if (owned)
           g_variant_unref(meta);
