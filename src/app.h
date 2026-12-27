@@ -99,8 +99,9 @@ void xw_app_wayland_dispatch(XWApp *app);
 XWWlWindow *xw_app_wl_window(XWApp *app, int i);
 
 /* Whether any live backend presents frames continuously (has a set_paused
- * hook, i.e. video). The daemon event loop must keep a periodic DPMS poll
- * while this is true so a screen-off pauses the renderer. */
+ * hook, i.e. video/web). The daemon event loop must keep a periodic poll
+ * while this is true so screen-off and fullscreen clients can pause the
+ * renderer and resume it when they go away. */
 int xw_app_dpms_watch_required(XWApp *app);
 
 /* Route an X event to the owning window: pointer forwarding + backend
@@ -126,11 +127,12 @@ int xw_app_clear_props(XWApp *app, const XWConfig *cfg, XWError *err);
 int xw_app_control(XWApp *app, const XWConfig *cfg, const char *name,
                    const char *value, XWError *err);
 
-/* Poll the X DPMS power state (throttled internally, ~500ms) and pause or
- * resume rendering backends when the display enters/exits a powered-off
- * state. Rendering backends keep presenting frames while DPMS is off, which
- * wakes the display back up; pausing them keeps it off. Safe to call from
- * any event loop iteration. */
+/* Poll DPMS and X11 fullscreen clients (X11 root/client events trigger an
+ * immediate rescan; a ~500ms poll is the fallback) and pause or resume
+ * rendering backends when the display is powered off or a fullscreen/covering
+ * client covers their window. Rendering backends keep presenting frames while
+ * DPMS is off or hidden behind fullscreen, which keeps the display awake and
+ * wastes GPU/CPU. Safe to call from any event loop iteration. */
 void xw_app_dpms_poll(XWApp *app);
 
 /* ------------------------------------------------------------------ *

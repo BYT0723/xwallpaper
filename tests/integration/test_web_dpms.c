@@ -304,8 +304,75 @@ static void test_web_dpms_freeze(void) {
   xw_x11_destroy_window(win);
 }
 
+static void test_audio_context_pause(void) {
+  TEST_BEGIN("pause suspends running AudioContext and resumes only it");
+  XWError err;
+  memset(&err, 0, sizeof(err));
+  Display *dpy = xw_x11_open_display(&err);
+  TEST_CHECK(dpy != NULL);
+  if (!dpy)
+    return;
+
+  XWConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.target = XW_TARGET_GEOM;
+  cfg.have_geom = 1;
+  snprintf(cfg.name, sizeof(cfg.name), "webactx");
+  cfg.geom_x = 0;
+  cfg.geom_y = 0;
+  cfg.geom_w = 400;
+  cfg.geom_h = 300;
+
+  XWWindow *win = xw_x11_create_window(dpy, &cfg, 0, 0, 400, 300, &err);
+  TEST_CHECK(win != NULL);
+  if (!win)
+    return;
+
+  XWBackendOpt opt;
+  memset(&opt, 0, sizeof(opt));
+  opt.type = XW_BACKEND_WEB;
+  opt.path = "tests/data/webdir";
+  XWBackend backend = *xw_web_backend_new();
+  TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
+  GtkWidget *view = find_web_view();
+  TEST_CHECK(view != NULL);
+  if (view) {
+    static const char page[] =
+        "<html><body><script>"
+        "window.__susp=0;window.__res=0;"
+        "window.__c1=new AudioContext();"
+        "window.__r1=1;"
+        "Object.defineProperty(window.__c1,'state',{configurable:true,"
+        "get:function(){return window.__r1?'running':'suspended';}});"
+        "window.__c1.suspend=function(){window.__susp++;window.__r1=0;"
+        "return Promise.resolve();};"
+        "window.__c1.resume=function(){window.__res++;window.__r1=1;"
+        "return Promise.resolve();};"
+        "window.__c2=new AudioContext();"
+        "window.__r2=0;"
+        "Object.defineProperty(window.__c2,'state',{configurable:true,"
+        "get:function(){return window.__r2?'running':'suspended';}});"
+        "window.__c2.suspend=function(){window.__susp+=100;"
+        "return Promise.resolve();};"
+        "window.__c2.resume=function(){window.__res+=100;"
+        "return Promise.resolve();};"
+        "</script></body></html>";
+    webkit_web_view_load_html(WEBKIT_WEB_VIEW(view), page, NULL);
+    pump_gtk(dpy, 4);
+    backend.set_paused(&backend, 1);
+    pump_gtk(dpy, 1);
+    TEST_CHECK_EQ_INT(js_int(view, "String(window.__susp)"), 1);
+    backend.set_paused(&backend, 0);
+    pump_gtk(dpy, 1);
+    TEST_CHECK_EQ_INT(js_int(view, "String(window.__res)"), 1);
+  }
+  backend.destroy(&backend);
+  xw_x11_destroy_window(win);
+}
+
 int main(void) {
   TEST_SUITE("web dpms freeze (Xvfb)");
   test_web_dpms_freeze();
+  test_audio_context_pause();
   TEST_SUMMARY();
 }

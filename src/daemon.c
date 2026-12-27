@@ -396,9 +396,9 @@ int xw_daemon_main(void) {
       break;
     }
 
-    /* pause/resume rendering backends when the display DPMS state changes
-     * (throttled internally; keeps video wallpapers from re-waking the
-     * display after lock/screen-off) */
+    /* pause/resume rendering backends when the display DPMS state changes or
+     * a fullscreen client covers a wallpaper (keeps video/DPMS wallpapers from
+     * re-waking the display and promises a fast rescan on fullscreen changes) */
     xw_app_dpms_poll(cur);
 
     /* WE audio + media fan-out for web wallpapers. */
@@ -448,6 +448,9 @@ int xw_daemon_main(void) {
         }
         xw_app_handle_event(cur, &ev);
       }
+      /* root/client events set fullscreen_dirty; rescan now instead of
+       * waiting for the next poll tick */
+      xw_app_dpms_poll(cur);
     }
 
     if (layout_pending) {

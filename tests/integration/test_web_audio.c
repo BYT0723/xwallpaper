@@ -132,6 +132,14 @@ static void test_audio_listener_end_to_end(void) {
   xw_web_we_push(bins2);
   TEST_CHECK_EQ_INT(xw_web_we_eval_count(), n0 + 1);
 
+  backend.set_paused(&backend, 1);
+  TEST_CHECK_EQ_INT(xw_web_we_want(), 0);
+  int n1 = xw_web_we_eval_count();
+  xw_web_we_push(bins2);
+  TEST_CHECK_EQ_INT(xw_web_we_eval_count(), n1);
+  backend.set_paused(&backend, 0);
+  TEST_CHECK_EQ_INT(xw_web_we_want(), 1);
+
   backend.destroy(&backend);
   xw_x11_destroy_window(win);
   pump_gtk(dpy, 1);

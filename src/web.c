@@ -77,7 +77,8 @@ typedef struct {
   int ctl_paused;
   int ctl_quiet;       /* transient lock-screen mute: no pause, no state */
   int ctl_started;     /* 0 = leave the page's own mixing alone */
-  int dpms_paused;     /* DPMS power-off freeze, independent of ctl_paused */
+  int auto_paused;     /* system pause (DPMS off or fullscreen), independent of ctl_paused */
+  int auto_hide;       /* hide window while paused (DPMS only; fullscreen freezes) */
   int no_accel;        /* --no-accel: software compositing for this view */
   double fps;          /* --fps: frame limit advertised to the page (0 = unset) */
   /* WE user properties from <root>/project.json (dir mode only) plus
@@ -127,7 +128,7 @@ static void web_reg_remove(WebCtx *ctx) {
 
 int xw_web_we_want(void) {
   for (int i = 0; i < g_nviews; i++)
-    if (g_views[i]->want_audio)
+    if (g_views[i]->want_audio && !g_views[i]->auto_paused)
       return 1;
   return 0;
 }
@@ -143,7 +144,7 @@ void xw_web_we_push(const float bins[128]) {
     return;
   for (int i = 0; i < g_nviews; i++) {
     if (g_views[i]->want_audio && g_views[i]->view &&
-        !g_views[i]->dpms_paused) {
+        !g_views[i]->auto_paused) {
       if (g_views[i]->has_audio &&
           strcmp(g_views[i]->last_audio, json) == 0)
         continue;
@@ -319,7 +320,7 @@ static const char *kAudioCtlJS =
     "(function(){"
     "if(window.__xwCtl)return;"
     /* master 1 = leave the page's own level alone, 0 = silent. */
-    "var st=window.__xwCtl={master:1,muted:false,started:false,els:[],gains:[]};"
+    "var st=window.__xwCtl={master:1,muted:false,started:false,els:[],gains:[],ctxs:[]};"
     "var vd=null;"
     "try{vd=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'volume');}"
     "catch(x){}"
@@ -338,6 +339,81 @@ static const char *kAudioCtlJS =
     "var r=st.els[i],e=r&&typeof r.deref==='function'?r.deref():r;"
     "if(e)out.push(e);else st.els.splice(i--,1);}"
     "return out;}"
+    "function trackCtx(c){if(!c||c.__xwCT)return;c.__xwCT=1;"
+    "try{st.ctxs.push(new WeakRef(c));}catch(x){st.ctxs.push(c);}"
+    "if(st.ctxs.length>32)liveCtxs();}"
+    "function liveCtxs(){"
+    "var out=[];"
+    "for(var i=0;i<st.ctxs.length;i++){"
+    "var r=st.ctxs[i],c=r&&typeof r.deref==='function'?r.deref():r;"
+    "if(c)out.push(c);else st.ctxs.splice(i--,1);}"
+    "return out;}"
+    "function wrapCtx(name){try{var C=window[name];"
+    "if(typeof C!=='function')return;"
+    "window[name]=new Proxy(C,{construct:function(T,a,nt){"
+    "var c=Reflect.construct(T,a,nt);trackCtx(c);return c;}});}catch(x){}}"
+    "wrapCtx('AudioContext');wrapCtx('webkitAudioContext');"
+    /* Freeze page time while auto-paused: keep the mapped window showing its
+     * last frame instead of hiding it behind translucent fullscreen clients. */
+    "var oST=window.setTimeout.bind(window),oSI=window.setInterval.bind(window),"
+    "oCT=window.clearTimeout.bind(window),oCI=window.clearInterval.bind(window);"
+    "var tseq=-1,timers={};"
+    "function clearNT(t){if(!t.nid)return;if(t.repeat)oCI(t.nid);else oCT(t.nid);t.nid=0;}"
+    "function schedT(id){var t=timers[id];if(!t||t.nid||st.frozen)return;"
+    "if(t.repeat){t.nid=oSI(function(){if(st.frozen)return;"
+    "try{t.fn.apply(null,t.args);}catch(x){}},t.delay);}"
+    "else{t.nid=oST(function(){if(st.frozen)return;t.nid=0;delete timers[id];"
+    "try{t.fn.apply(null,t.args);}catch(x){}},t.delay);}}"
+    "function addT(rep){return function(fn,delay){"
+    "if(typeof fn!=='function')return (rep?oSI:oST)(fn,delay);"
+    "var id=tseq--;timers[id]={fn:fn,delay:delay||0,"
+    "args:Array.prototype.slice.call(arguments,2),repeat:rep,nid:0};"
+    "schedT(id);return id;};}"
+    "window.setTimeout=addT(0);window.setInterval=addT(1);"
+    "window.clearTimeout=function(id){if(id<0&&timers[id]){clearNT(timers[id]);"
+    "delete timers[id];}else oCT(id);};"
+    "window.clearInterval=function(id){if(id<0&&timers[id]){clearNT(timers[id]);"
+    "delete timers[id];}else oCI(id);};"
+    "var oRAF=window.requestAnimationFrame&&window.requestAnimationFrame.bind(window),"
+    "oCRAF=window.cancelAnimationFrame&&window.cancelAnimationFrame.bind(window),"
+    "rseq=-1,rafs={};"
+    "function schedR(id){var r=rafs[id];if(!r||r.nid||st.frozen||!oRAF)return;"
+    "r.nid=oRAF(function(ts){if(!rafs[id])return;r.nid=0;if(st.frozen)return;"
+    "delete rafs[id];try{r.cb(ts);}catch(x){}});}"
+    "if(oRAF){window.requestAnimationFrame=function(cb){"
+    "var id=rseq--;rafs[id]={cb:cb,nid:0};schedR(id);return id;};"
+    "window.cancelAnimationFrame=function(id){var r=rafs[id];"
+    "if(r){if(r.nid)oCRAF(r.nid);delete rafs[id];}else oCRAF(id);};}"
+    "function freezeAnims(){"
+    "st.anims=[];"
+    "try{var s=document.getElementById('__xwFreezeStyle');"
+    "if(!s){s=document.createElement('style');s.id='__xwFreezeStyle';"
+    "s.textContent='*,*::before,*::after{animation-play-state:paused!important;}';"
+    "(document.head||document.documentElement||document).appendChild(s);}"
+    "}catch(x){}"
+    "try{if(document.getAnimations){var aa=document.getAnimations();"
+    "for(var i=0;i<aa.length;i++){var a=aa[i];"
+    "if(a.playState==='running'){try{a.pause();a.__xwWR=1;st.anims.push(a);}"
+    "catch(x){}}}}}catch(x){}"
+    "}"
+    "function thawAnims(){"
+    "try{var s=document.getElementById('__xwFreezeStyle');if(s)s.remove();}catch(x){}"
+    "var aa=st.anims||[];st.anims=[];"
+    "for(var i=0;i<aa.length;i++){var a=aa[i];"
+    "if(a.__xwWR){a.__xwWR=0;try{a.play();}catch(x){}}}"
+    "}"
+    "window.__xwCtlFreeze=function(on){on=!!on;if(st.frozen===on)return;"
+    "st.frozen=on;"
+    "if(on){"
+    "for(var id in timers)clearNT(timers[id]);"
+    "if(oRAF)for(var id in rafs){var r=rafs[id];"
+    "if(r.nid){oCRAF(r.nid);r.nid=0;}}"
+    "freezeAnims();"
+    "}else{"
+    "thawAnims();"
+    "if(oRAF)for(var id in rafs)schedR(id);"
+    "for(var id in timers)schedT(id);"
+    "}};"
     /* Compose rather than assign: __xwVol holds the level the page asked
      * for, so a page that keeps re-syncing its own BGM level (which is what
      * WE web wallpapers do) cannot undo the master. */
@@ -391,6 +467,17 @@ static const char *kAudioCtlJS =
     "for(var i=0;i<n.length;i++)doit(n[i]);"
     "var le=liveEls();"
     "for(var i=0;i<le.length;i++)doit(le[i]);"
+    "var lc=liveCtxs();"
+    "for(var i=0;i<lc.length;i++){"
+    "var c=lc[i];try{"
+    "if(what==='pause'){"
+    "if(c.state==='running'){c.__xwWasRunning=1;"
+    "var sp=c.suspend();if(sp&&sp.catch)sp.catch(function(){});}}"
+    "else if(what==='play'){"
+    "if(!c.__xwWasRunning)continue;"
+    "c.__xwWasRunning=0;"
+    "var rp=c.resume();if(rp&&rp.catch)rp.catch(function(){});}"
+    "}catch(x){}}"
     "};"
     /* Everything above only holds if the page's own writes go through it. */
     "try{"
@@ -419,6 +506,7 @@ static const char *kAudioCtlJS =
     "try{if(typeof AudioNode!=='undefined'&&window.AudioDestinationNode){"
     "var connect=AudioNode.prototype.connect;"
     "AudioNode.prototype.connect=function(dest){"
+    "try{trackCtx(this.context);}catch(x){}"
     "try{"
     "if(!this.__xwM&&dest instanceof AudioDestinationNode){"
     "var c=this.context,g=c.createGain();"
@@ -466,7 +554,7 @@ static int web_media_send(WebCtx *ctx, const char *fn, const char *payload,
 
 int xw_web_media_want(void) {
   for (int i = 0; i < g_nviews; i++)
-    if (g_views[i]->media_want)
+    if (g_views[i]->media_want && !g_views[i]->auto_paused)
       return 1;
   return 0;
 }
@@ -479,7 +567,7 @@ void xw_web_media_push(const XWMediaInfo *m) {
   for (int i = 0; i < g_nviews; i++) {
     WebCtx *ctx = g_views[i];
     int props_pushed = 0;
-    if (!ctx->view || ctx->dead)
+    if (!ctx->view || ctx->dead || ctx->auto_paused)
       continue;
     if ((ctx->media_want & (1u << XW_MEDIA_PROPS)) &&
         m->v_props > ctx->media_seen[XW_MEDIA_PROPS] &&
@@ -583,7 +671,7 @@ static void web_sync_view_mute(WebCtx *ctx) {
   int want;
   if (!ctx || !ctx->view)
     return;
-  want = ctx->dpms_paused || ctx->ctl_quiet ||
+  want = ctx->auto_paused || ctx->ctl_quiet ||
          (ctx->ctl_started && ctx->ctl_muted);
   webkit_web_view_set_is_muted(WEBKIT_WEB_VIEW(ctx->view),
                                want ? TRUE : FALSE);
@@ -604,8 +692,10 @@ static void web_push_audio_ctl(WebCtx *ctx) {
       web_eval(ctx, "window.__xwCtlMedia&&window.__xwCtlMedia('pause');");
   }
   web_sync_view_mute(ctx);
-  if (ctx->dpms_paused)
-    web_eval(ctx, "window.__xwCtlMedia&&window.__xwCtlMedia('pause');");
+  if (ctx->auto_paused)
+    web_eval(ctx,
+             "window.__xwCtlFreeze&&window.__xwCtlFreeze(true);"
+             "window.__xwCtlMedia&&window.__xwCtlMedia('pause');");
 }
 
 /* Wallpaper Engine user properties: <root>/project.json general.properties
@@ -1172,9 +1262,9 @@ static int web_control(XWBackend *b, const char *name, const char *value,
     if (strcmp(name, "mute") == 0) {
       ctx->ctl_started = 1;
       web_push_audio_ctl(ctx);
-    } else if (!ctx->dpms_paused) {
-      /* DPMS-frozen pages stay paused regardless; a play here only clears
-       * the user flag and is replayed on DPMS resume. */
+    } else if (!ctx->auto_paused) {
+      /* auto-paused pages stay paused regardless; a play here only clears
+       * the user flag and is replayed on resume. */
       snprintf(js, sizeof(js),
                "window.__xwCtlMedia&&window.__xwCtlMedia('%s');",
                want ? "pause" : "play");
@@ -1915,7 +2005,8 @@ static void web_deliver_we_properties(WebKitWebView *view, WebCtx *ctx) {
  * applyGeneralProperties and react to pause/resume via setPaused. Both
  * methods are optional, and a page may define the listener after
  * document-start, so retry briefly like the property path. Pause has one
- * source of truth: the user paused OR DPMS froze the screen. */
+ * source of truth: the user paused OR the system auto-paused (DPMS off or a
+ * fullscreen client). */
 static void web_notify_listener_state(WebCtx *ctx) {
   char gen[128] = "";
   char js[512];
@@ -1933,7 +2024,7 @@ static void web_notify_listener_state(WebCtx *ctx) {
            "%s"
            "try{if(L.setPaused)L.setPaused(%s);}catch(e){}"
            "}a();})();",
-           gen, (ctx->dpms_paused || ctx->ctl_paused) ? "true" : "false");
+           gen, (ctx->auto_paused || ctx->ctl_paused) ? "true" : "false");
   web_eval(ctx, js);
 }
 
@@ -2456,7 +2547,7 @@ static void web_show_x11(WebCtx *ctx) {
   web_drop_key_mask(ctx->window);
   web_drop_key_mask(ctx->view);
   g_signal_connect(ctx->view, "map-event", G_CALLBACK(web_view_map_cb), ctx);
-  if (ctx->dpms_paused)
+  if (ctx->auto_hide)
     gtk_widget_hide(ctx->window);
 }
 
@@ -2601,22 +2692,34 @@ static void web_stop(XWBackend *b) {
     webkit_web_view_stop_loading(WEBKIT_WEB_VIEW(ctx->view));
 }
 
-/* DPMS power-off freeze: stop presenting (so the display stays off),
- * hard-mute the view and pause page media. Mirrors the video
- * set_paused hook; dpms_paused is independent of the user's ctl_paused
- * so a DPMS cycle never clears a manual pause. */
-static void web_set_paused(XWBackend *b, int paused) {
+/* System auto-pause: DPMS off hides the window (so the display stays off);
+ * a fullscreen client keeps the window mapped and freezes the last frame so
+ * translucent fullscreen windows still show the wallpaper. Both hard-mute the
+ * view and pause page media/AudioContexts. auto_paused is independent of the
+ * user's ctl_paused so a cycle never clears a manual pause. */
+static void web_set_paused(XWBackend *b, int mode) {
   WebCtx *ctx = (WebCtx *)b->priv;
   if (!ctx || !ctx->view || !ctx->window)
     return;
-  ctx->dpms_paused = paused ? 1 : 0;
+  int paused = mode != XW_PAUSE_NONE;
+  int hide = mode == XW_PAUSE_SCREEN;
+  int was_hidden = ctx->auto_hide;
+  ctx->auto_paused = paused;
+  ctx->auto_hide = hide;
   if (paused) {
     web_sync_view_mute(ctx);
-    web_eval(ctx, "window.__xwCtlMedia&&window.__xwCtlMedia('pause');");
-    gtk_widget_hide(ctx->window);
+    web_eval(ctx,
+             "window.__xwCtlFreeze&&window.__xwCtlFreeze(true);"
+             "window.__xwCtlMedia&&window.__xwCtlMedia('pause');");
+    if (hide)
+      gtk_widget_hide(ctx->window);
+    else if (was_hidden)
+      gtk_widget_show(ctx->window);
   } else {
-    gtk_widget_show(ctx->window);
+    if (was_hidden)
+      gtk_widget_show(ctx->window);
     web_sync_view_mute(ctx);
+    web_eval(ctx, "window.__xwCtlFreeze&&window.__xwCtlFreeze(false);");
     if (!ctx->ctl_paused)
       web_eval(ctx, "window.__xwCtlMedia&&window.__xwCtlMedia('play');");
   }
@@ -2842,7 +2945,7 @@ static void web_show_wl(WebCtx *ctx) {
   }
 
   gtk_widget_show_all(ctx->window);
-  if (ctx->dpms_paused)
+  if (ctx->auto_hide)
     gtk_widget_hide(ctx->window);
 }
 

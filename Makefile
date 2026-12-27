@@ -134,6 +134,7 @@ TEST_BIN := $(TEST_SRC:.c=)
 INTEG_BIN := tests/integration/test_x11 tests/integration/test_image \
              tests/integration/test_video tests/integration/test_web \
              tests/integration/test_web_dpms \
+             tests/integration/test_fullscreen_pause \
              tests/integration/test_web_audio \
              tests/integration/test_web_media \
              tests/integration/test_app_geom tests/integration/test_app_all \

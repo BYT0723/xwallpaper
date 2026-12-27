@@ -19,6 +19,15 @@ enum {
   XW_BACKEND_WEB,
 };
 
+/* Why a backend was auto-paused. XW_PAUSE_SCREEN may hide the window (DPMS
+ * off); XW_PAUSE_FULLSCREEN keeps the last frame visible behind the
+ * fullscreen client while freezing rendering. */
+enum {
+  XW_PAUSE_NONE = 0,
+  XW_PAUSE_SCREEN = 1,
+  XW_PAUSE_FULLSCREEN = 2,
+};
+
 /* Image scale modes */
 enum {
   XW_SCALE_STRETCH = 0, /* fit exactly, ignore aspect */
@@ -103,11 +112,12 @@ struct XWBackend {
    * window/state so a control never diverges from the saved flags. May be
    * NULL (backend keeps no readable state). */
   int (*get_ctl)(XWBackend *b, const char *name, char *out, size_t n);
-  /* optional: pause/resume rendering when the X display is in DPMS
-   * power-off (standby/suspend/off). Rendering backends (e.g. mpv) keep
-   * presenting frames while DPMS is off, which wakes the display back up.
-   * May be NULL (static images need no pause). */
-  void (*set_paused)(XWBackend *b, int paused);
+  /* optional: pause/resume rendering. mode is XW_PAUSE_*: SCREEN means
+   * DPMS power-off (hide the window so rendering stops and the display
+   * stays off); FULLSCREEN means covered by a fullscreen client (freeze the
+   * last frame, keep the window mapped); NONE resumes. May be NULL (static
+   * images need no pause). */
+  void (*set_paused)(XWBackend *b, int mode);
   /* optional: 启动早期 GPU 未就绪时, 渲染资源可能建不起来 (mpv 的 Vulkan
    * swapchain 创建失败会丢掉 video track, 窗口在但画面黑)。此方法检测渲染
    * 是否健康, 需要重建时返回 1 并触发自愈 (mpv 重新 loadfile)。0 = 健康,

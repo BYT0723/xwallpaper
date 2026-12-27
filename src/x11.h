@@ -30,6 +30,7 @@ typedef struct XWWindow {
   int type;               /* XW_BACKEND_* */
   char path[1024];
   int rotation;           /* video rotation 0/90/180/270 (for --list & state) */
+  int pause_mode;         /* XW_PAUSE_*: DPMS off or fullscreen client */
 
   /* backend flags snapshot (from cfg at set), persisted to state so
    * restore rebuilds the wallpaper exactly as it was set */

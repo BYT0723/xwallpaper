@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <X11/Xatom.h>
 #include <X11/extensions/Xrandr.h>
 #include <X11/extensions/dpms.h>
 #include <glib.h>
@@ -32,11 +33,12 @@ struct XWApp {
   int dpms_queried;
   int dpms_power_level;
   uint64_t dpms_last_poll_ms;
+  int fullscreen_dirty; /* root/client event queued an immediate rescan */
 };
 
 static XWApp *the_app = NULL;
 
-static void apply_dpms_to_backend(XWApp *app, XWBackend *b);
+static void apply_pause_to_window(XWApp *app, int idx, int force);
 
 static XWBackend *make_backend(const XWConfig *cfg, XWError *err) {
   int k = cfg->backend_explicit;
@@ -412,6 +414,8 @@ XWApp *xw_app_create(XWError *err) {
   app->dpms_power_level = -1;
   the_app = app;
   xw_x11_select_randr_input(dpy);
+  XSelectInput(dpy, DefaultRootWindow(dpy),
+               SubstructureNotifyMask | PropertyChangeMask);
   return app;
 }
 
@@ -442,7 +446,7 @@ static int create_span_piece(XWApp *app, const XWConfig *cfg,
     XW_ERROR_SET(err, 1, "backend failed to start");
     return -1;
   }
-  apply_dpms_to_backend(app, b);
+  apply_pause_to_window(app, app->nwins - 1, 1);
   return 0;
 }
 
@@ -514,7 +518,7 @@ static int app_set_wl(XWApp *app, const XWConfig *cfg, XWError *err) {
         XW_ERROR_SET(err, 1, "backend failed to start");
         return -1;
       }
-      apply_dpms_to_backend(app, app->backends[i]);
+      apply_pause_to_window(app, i, 1);
     }
     return 0;
   }
@@ -545,7 +549,7 @@ static int app_set_wl(XWApp *app, const XWConfig *cfg, XWError *err) {
                opt.path ? opt.path : "");
       app->wlwins[idx]->rotation = cfg->rotate;
       capture_wl_flags(app->wlwins[idx], cfg);
-      apply_dpms_to_backend(app, old);
+      apply_pause_to_window(app, idx, 1);
       return 0;
     }
     backend_destroy(app, old);
@@ -579,7 +583,7 @@ static int app_set_wl(XWApp *app, const XWConfig *cfg, XWError *err) {
       XW_ERROR_SET(err, 1, "backend failed to start");
       return -1;
     }
-    apply_dpms_to_backend(app, b);
+    apply_pause_to_window(app, idx, 1);
     return 0;
   }
 
@@ -595,7 +599,7 @@ static int app_set_wl(XWApp *app, const XWConfig *cfg, XWError *err) {
     XW_ERROR_SET(err, 1, "backend failed to start");
     return -1;
   }
-  apply_dpms_to_backend(app, app->backends[app->nwins - 1]);
+  apply_pause_to_window(app, app->nwins - 1, 1);
   return 0;
 }
 #endif
@@ -647,7 +651,7 @@ int xw_app_set(XWApp *app, const XWConfig *cfg, XWError *err) {
         XW_ERROR_SET(err, 1, "backend failed to start");
         return -1;
       }
-      apply_dpms_to_backend(app, app->backends[i]);
+      apply_pause_to_window(app, i, 1);
     }
     return 0;
   }
@@ -682,7 +686,7 @@ int xw_app_set(XWApp *app, const XWConfig *cfg, XWError *err) {
                opt.path ? opt.path : "");
       app->wins[idx]->rotation = cfg->rotate;
       capture_x11_flags(app->wins[idx], cfg);
-      apply_dpms_to_backend(app, old);
+      apply_pause_to_window(app, idx, 1);
       return 0;
     }
     /* 不同类型才销毁重建 */
@@ -717,7 +721,7 @@ int xw_app_set(XWApp *app, const XWConfig *cfg, XWError *err) {
       XW_ERROR_SET(err, 1, "backend failed to start");
       return -1;
     }
-    apply_dpms_to_backend(app, b);
+    apply_pause_to_window(app, idx, 1);
     return 0;
   }
 
@@ -735,7 +739,7 @@ int xw_app_set(XWApp *app, const XWConfig *cfg, XWError *err) {
     XW_ERROR_SET(err, 1, "backend failed to start");
     return -1;
   }
-  apply_dpms_to_backend(app, app->backends[app->nwins - 1]);
+  apply_pause_to_window(app, app->nwins - 1, 1);
   return 0;
 }
 
@@ -1065,6 +1069,23 @@ static int dispatch_key(XWWindow *win, XWBackend *b, XEvent *ev) {
 }
 
 int xw_app_handle_event(XWApp *app, XEvent *ev) {
+  if (app && app->dpy) {
+    Window root = DefaultRootWindow(app->dpy);
+    if (ev->xany.window == root) {
+      app->fullscreen_dirty = 1;
+      return 1;
+    }
+    if (ev->type == PropertyNotify &&
+        (ev->xproperty.atom ==
+             XInternAtom(app->dpy, "_NET_WM_STATE", False) ||
+         ev->xproperty.atom ==
+             XInternAtom(app->dpy, "_NET_WM_DESKTOP", False) ||
+         ev->xproperty.atom ==
+             XInternAtom(app->dpy, "_NET_WM_WINDOW_TYPE", False))) {
+      app->fullscreen_dirty = 1;
+      return 1;
+    }
+  }
   for (int i = 0; i < app->nwins; i++) {
     XWWindow *win = app->wins[i];
     if (win && ev->xany.window == win->win) {
@@ -1251,12 +1272,272 @@ static uint64_t now_monotonic_ms(void) {
   return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
-/* Distribute the current DPMS state to one backend. Newly created backends
- * must start paused if the display is already powered off, otherwise they
- * keep presenting frames until the next state change. */
-static void apply_dpms_to_backend(XWApp *app, XWBackend *b) {
-  if (app->dpms_power_level >= 0 && b && b->set_paused)
-    b->set_paused(b, app->dpms_power_level != DPMSModeOn);
+static int ignore_x_error(Display *dpy, XErrorEvent *ev) {
+  (void)dpy;
+  (void)ev;
+  return 0;
+}
+
+static int get_u32_prop(Display *dpy, Window w, Atom prop, unsigned long *out) {
+  Atom type;
+  int format;
+  unsigned long nitems, after;
+  unsigned char *data = NULL;
+  int ok = 0;
+  if (XGetWindowProperty(dpy, w, prop, 0, 1, False, XA_CARDINAL, &type,
+                         &format, &nitems, &after, &data) == Success &&
+      data) {
+    if (format == 32 && nitems >= 1) {
+      *out = *(unsigned long *)data;
+      ok = 1;
+    }
+    XFree(data);
+  }
+  return ok;
+}
+
+static int window_has_fullscreen_state(Display *dpy, Window client) {
+  Atom a_state = XInternAtom(dpy, "_NET_WM_STATE", False);
+  Atom a_full = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
+  Atom type;
+  int format;
+  unsigned long nitems, after;
+  unsigned char *data = NULL;
+  int fullscreen = 0;
+  if (XGetWindowProperty(dpy, client, a_state, 0, 1024, False, XA_ATOM,
+                         &type, &format, &nitems, &after, &data) == Success &&
+      data && format == 32 && type == XA_ATOM) {
+    unsigned long *atoms = (unsigned long *)data;
+    for (unsigned long i = 0; i < nitems; i++)
+      if (atoms[i] == (unsigned long)a_full) {
+        fullscreen = 1;
+        break;
+      }
+  }
+  if (data)
+    XFree(data);
+  return fullscreen;
+}
+
+static int window_type_excluded(Display *dpy, Window client) {
+  static const char *const excluded[] = {
+      "_NET_WM_WINDOW_TYPE_DESKTOP", "_NET_WM_WINDOW_TYPE_DOCK",
+      "_NET_WM_WINDOW_TYPE_TOOLBAR", "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+      "_NET_WM_WINDOW_TYPE_TOOLTIP", "_NET_WM_WINDOW_TYPE_MENU",
+      "_NET_WM_WINDOW_TYPE_SPLASH"};
+  Atom a_type = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
+  Atom type;
+  int format;
+  unsigned long nitems, after;
+  unsigned char *data = NULL;
+  int excluded_flag = 0;
+  if (XGetWindowProperty(dpy, client, a_type, 0, 32, False, XA_ATOM, &type,
+                         &format, &nitems, &after, &data) == Success &&
+      data && format == 32 && type == XA_ATOM) {
+    unsigned long *atoms = (unsigned long *)data;
+    for (unsigned long i = 0; i < nitems && !excluded_flag; i++) {
+      for (size_t j = 0; j < sizeof(excluded) / sizeof(excluded[0]); j++) {
+        if (atoms[i] ==
+            (unsigned long)XInternAtom(dpy, excluded[j], False)) {
+          excluded_flag = 1;
+          break;
+        }
+      }
+    }
+  }
+  if (data)
+    XFree(data);
+  return excluded_flag;
+}
+
+static int window_covers_rect(Display *dpy, Window root, Window w,
+                              XWWindow *win) {
+  XWindowAttributes attrs;
+  if (!XGetWindowAttributes(dpy, w, &attrs) ||
+      attrs.map_state != IsViewable || attrs.width == 0 ||
+      attrs.height == 0)
+    return 0;
+  Window child;
+  int rx, ry;
+  if (!XTranslateCoordinates(dpy, w, root, 0, 0, &rx, &ry, &child))
+    return 0;
+  long cw = (long)attrs.width + 2L * attrs.border_width;
+  long ch = (long)attrs.height + 2L * attrs.border_width;
+  return (long)rx <= win->x && (long)ry <= win->y &&
+         (long)rx + cw >= (long)win->x + (long)win->width &&
+         (long)ry + ch >= (long)win->y + (long)win->height;
+}
+
+static Window root_ancestor(Display *dpy, Window root, Window w) {
+  Window cur = w;
+  for (int depth = 0; depth < 64 && cur && cur != root; depth++) {
+    Window troot, parent, *children = NULL;
+    unsigned int n = 0;
+    if (!XQueryTree(dpy, cur, &troot, &parent, &children, &n))
+      return 0;
+    if (children)
+      XFree(children);
+    if (!parent || parent == cur)
+      return 0;
+    if (parent == root)
+      return cur;
+    cur = parent;
+  }
+  return 0;
+}
+
+static int root_index_of(Window *children, unsigned int n, Window w) {
+  for (unsigned int i = 0; i < n; i++)
+    if (children[i] == w)
+      return (int)i;
+  return -1;
+}
+
+static int root_child_is_managed(Display *dpy, Window root, Window child,
+                                 unsigned long *clients,
+                                 unsigned long nclients) {
+  for (unsigned long i = 0; i < nclients; i++) {
+    Window c = (Window)clients[i];
+    if (c && root_ancestor(dpy, root, c) == child)
+      return 1;
+  }
+  return 0;
+}
+
+static int on_current_desktop(Display *dpy, Window w, int have_current,
+                              unsigned long current_desktop,
+                              Atom a_wmdesk) {
+  if (!have_current)
+    return 1;
+  unsigned long desk = 0;
+  if (get_u32_prop(dpy, w, a_wmdesk, &desk) && desk != current_desktop &&
+      desk != 0xFFFFFFFFul)
+    return 0;
+  return 1;
+}
+
+/* True when a mapped, current-desktop window covers the whole wallpaper rect.
+ * Managed EWMH clients are checked via _NET_CLIENT_LIST (fullscreen state or
+ * geometry fallback); override-redirect/unmanaged root children above the
+ * wallpaper are checked by stacking geometry. Sticky clients and windows on
+ * the current desktop count; docks/desktop panels and windows below the
+ * wallpaper are ignored. */
+static int fullscreen_covers_window(Display *dpy, XWWindow *win) {
+  if (!dpy || !win || win->width == 0 || win->height == 0)
+    return 0;
+  Window root = DefaultRootWindow(dpy);
+  Atom a_list = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
+  Atom a_cur = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
+  Atom a_wmdesk = XInternAtom(dpy, "_NET_WM_DESKTOP", False);
+
+  XErrorHandler old_handler = XSetErrorHandler(ignore_x_error);
+  int covered = 0;
+  unsigned long current_desktop = 0xFFFFFFFFul;
+  int have_current = get_u32_prop(dpy, root, a_cur, &current_desktop);
+
+  Window troot, parent, *root_children = NULL;
+  unsigned int nroot = 0;
+  int have_tree =
+      XQueryTree(dpy, root, &troot, &parent, &root_children, &nroot) != 0;
+  Window wall_top = have_tree ? root_ancestor(dpy, root, win->win) : 0;
+  int wall_idx = wall_top ? root_index_of(root_children, nroot, wall_top) : -1;
+
+  Atom type;
+  int format;
+  unsigned long nitems, after;
+  unsigned char *data = NULL;
+  int got_list = XGetWindowProperty(dpy, root, a_list, 0, 1024, False,
+                                    XA_WINDOW, &type, &format, &nitems,
+                                    &after, &data) == Success;
+  unsigned long *clients = NULL;
+  unsigned long nclients = 0;
+  if (got_list && data && format == 32 && type == XA_WINDOW) {
+    clients = (unsigned long *)data;
+    nclients = nitems;
+  }
+
+  if (have_tree && wall_idx >= 0 && clients) {
+    for (unsigned long i = 0; i < nclients && !covered; i++) {
+      Window client = (Window)clients[i];
+      if (!client || client == win->win || client == root)
+        continue;
+      XSelectInput(dpy, client, PropertyChangeMask);
+      if (!on_current_desktop(dpy, client, have_current, current_desktop,
+                              a_wmdesk))
+        continue;
+      Window ctop = root_ancestor(dpy, root, client);
+      int cidx = ctop ? root_index_of(root_children, nroot, ctop) : -1;
+      if (cidx <= wall_idx)
+        continue;
+      int ewmh_full = window_has_fullscreen_state(dpy, client);
+      if (!ewmh_full && window_type_excluded(dpy, client))
+        continue;
+      if (window_covers_rect(dpy, root, client, win))
+        covered = 1;
+    }
+  }
+
+  if (have_tree && wall_idx >= 0) {
+    for (unsigned int i = (unsigned int)wall_idx + 1; i < nroot && !covered;
+         i++) {
+      Window child = root_children[i];
+      if (!child || child == root || child == win->win)
+        continue;
+      if (clients && root_child_is_managed(dpy, root, child, clients,
+                                           nclients))
+        continue;
+      if (!on_current_desktop(dpy, child, have_current, current_desktop,
+                              a_wmdesk))
+        continue;
+      if (window_type_excluded(dpy, child))
+        continue;
+      if (window_covers_rect(dpy, root, child, win))
+        covered = 1;
+    }
+  }
+
+  if (data)
+    XFree(data);
+  if (root_children)
+    XFree(root_children);
+  XSync(dpy, False);
+  XSetErrorHandler(old_handler);
+  return covered;
+}
+
+/* Distribute the current auto-pause state to one backend. Newly created
+ * backends must start paused if the display is off or a fullscreen client
+ * already covers them, otherwise they keep presenting frames until the next
+ * state change. */
+static void apply_pause_to_window(XWApp *app, int idx, int force) {
+  if (!app || idx < 0 || idx >= app->nwins)
+    return;
+  XWBackend *b = app->backends[idx];
+  if (!b || !b->set_paused)
+    return;
+  int dpms_off = app->dpms_power_level >= 0 &&
+                 app->dpms_power_level != DPMSModeOn;
+#ifdef XW_HAVE_WAYLAND
+  if (app->use_wayland) {
+    if (app->dpms_power_level >= 0)
+      b->set_paused(b, dpms_off ? XW_PAUSE_SCREEN : XW_PAUSE_NONE);
+    return;
+  }
+#endif
+  XWWindow *win = app->wins ? app->wins[idx] : NULL;
+  if (!win)
+    return;
+  int fullscreen = app->dpy ? fullscreen_covers_window(app->dpy, win) : 0;
+  int mode = dpms_off ? XW_PAUSE_SCREEN
+                      : (fullscreen ? XW_PAUSE_FULLSCREEN : XW_PAUSE_NONE);
+  int prev = win->pause_mode;
+  win->pause_mode = mode;
+  if (!force && mode == prev)
+    return;
+  if (force && app->dpms_power_level < 0 && mode == XW_PAUSE_NONE &&
+      prev == XW_PAUSE_NONE)
+    return;
+  b->set_paused(b, mode);
 }
 
 void xw_app_dpms_poll(XWApp *app) {
@@ -1276,26 +1557,30 @@ void xw_app_dpms_poll(XWApp *app) {
     app->dpms_available =
         DPMSQueryExtension(app->dpy, &ev_base, &err_base);
   }
-  if (!app->dpms_available)
-    return;
   uint64_t now = now_monotonic_ms();
   uint64_t gap = now - app->dpms_last_poll_ms;
-  if (gap < DPMS_POLL_INTERVAL_MS)
+  int due = gap >= DPMS_POLL_INTERVAL_MS;
+  int force = 0;
+  if (due) {
+    app->dpms_last_poll_ms = now;
+    if (app->dpms_available) {
+      int resync = app->dpms_power_level >= 0 && gap > DPMS_RESYNC_GAP_MS;
+      CARD16 power_level;
+      BOOL state;
+      if (DPMSInfo(app->dpy, &power_level, &state) &&
+          (power_level != app->dpms_power_level || resync)) {
+        app->dpms_power_level = power_level;
+        force = 1;
+      }
+    }
+  }
+  if (!due && !app->fullscreen_dirty)
     return;
-  app->dpms_last_poll_ms = now;
-  int resync = app->dpms_power_level >= 0 && gap > DPMS_RESYNC_GAP_MS;
-
-  CARD16 power_level;
-  BOOL state;
-  if (!DPMSInfo(app->dpy, &power_level, &state))
-    return;
-  if (power_level == app->dpms_power_level && !resync)
-    return;
-  app->dpms_power_level = power_level;
-
-  /* every powered-off mode (standby/suspend/off) must stop presenting */
+  app->fullscreen_dirty = 0;
+  /* every powered-off mode (standby/suspend/off) and every fullscreen client
+   * covering a wallpaper must stop presenting */
   for (int i = 0; i < app->nwins; i++)
-    apply_dpms_to_backend(app, app->backends[i]);
+    apply_pause_to_window(app, i, force);
 }
 
 static void pump_gtk(void) {
