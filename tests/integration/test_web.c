@@ -195,8 +195,9 @@ static void test_web_gst_playbin3_pinned(void) {
   XWBackendOpt opt;
   XWBackend backend;
 
-  TEST_BEGIN("web backend pins playbin3 for regular media");
+  TEST_BEGIN("web backend pins playbin3 and transient pulse props");
   unsetenv("WEBKIT_GST_USE_PLAYBIN3");
+  setenv("PULSE_PROP", "existing=1", 1);
   memset(&err, 0, sizeof(err));
   dpy = xw_x11_open_display(&err);
   TEST_CHECK(dpy != NULL);
@@ -222,6 +223,9 @@ static void test_web_gst_playbin3_pinned(void) {
 
   const char *v = getenv("WEBKIT_GST_USE_PLAYBIN3");
   TEST_CHECK(v != NULL && strcmp(v, "1") == 0);
+  v = getenv("PULSE_PROP");
+  TEST_CHECK(v != NULL &&
+             strcmp(v, "existing=1\nstate.restore-props=false") == 0);
 
   backend.destroy(&backend);
   xw_x11_destroy_window(win);

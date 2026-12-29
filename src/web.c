@@ -2307,7 +2307,14 @@ static void web_process_terminated_cb(WebKitWebView *view,
  * when Pulse is unreachable (pa_threaded_mainloop_start assertion); native
  * runs show autoaudiosink falls back to it once pulsesink fails. Take openal
  * out of auto-selection so a Pulse hiccup degrades to another sink instead of
- * killing the page. Inherited by the WebProcess via the environment. */
+ * killing the page. Inherited by the WebProcess via the environment.
+ *
+ * PULSE_PROP: WirePlumber persists stream mute/volume per application.name
+ * and restores them on every new xwallpaperd stream. WebKit's view mute
+ * (quiet, auto-pause, user mute) sets the Pulse stream mute, so a stream
+ * that dies while muted leaves the next one born muted even after the view
+ * is unmuted. Mark our streams transient so WirePlumber neither stores nor
+ * replays those flags; xwallpaper's own state is the source of truth. */
 static void web_pin_gst_env(void) {
   const char *cur;
   char *merged;
@@ -2315,16 +2322,24 @@ static void web_pin_gst_env(void) {
   if (!cur || !cur[0])
     g_setenv("WEBKIT_GST_USE_PLAYBIN3", "1", TRUE);
   cur = getenv("GST_PLUGIN_FEATURE_RANK");
-  if (!cur || !cur[0]) {
+  if (!cur || !cur[0])
     g_setenv("GST_PLUGIN_FEATURE_RANK", "openalsink:NONE", TRUE);
-    return;
+  else if (!strstr(cur, "openal")) {
+    merged = g_strjoin(",", cur, "openalsink:NONE", NULL);
+    if (merged) {
+      g_setenv("GST_PLUGIN_FEATURE_RANK", merged, TRUE);
+      g_free(merged);
+    }
   }
-  if (strstr(cur, "openal"))
-    return;
-  merged = g_strjoin(",", cur, "openalsink:NONE", NULL);
-  if (merged) {
-    g_setenv("GST_PLUGIN_FEATURE_RANK", merged, TRUE);
-    g_free(merged);
+  cur = getenv("PULSE_PROP");
+  if (!cur || !cur[0])
+    g_setenv("PULSE_PROP", "state.restore-props=false", TRUE);
+  else if (!strstr(cur, "state.restore-props=false")) {
+    merged = g_strjoin("\n", cur, "state.restore-props=false", NULL);
+    if (merged) {
+      g_setenv("PULSE_PROP", merged, TRUE);
+      g_free(merged);
+    }
   }
 }
 
@@ -2486,6 +2501,16 @@ static gboolean web_view_map_cb(GtkWidget *w, GdkEvent *ev, gpointer ud) {
   return FALSE;
 }
 
+/* GDK and the daemon use separate X11 connections. Flush all queued GTK/GDK
+ * requests and wait for the server before the caller destroys the raw parent
+ * window; otherwise a buffered property request for the reparented child can
+ * arrive after the parent's destruction and fail with BadWindow. */
+static void web_sync_gdk_display(void) {
+  GdkDisplay *dpy = gdk_display_get_default();
+  if (dpy)
+    gdk_display_sync(dpy);
+}
+
 /* Tear down the live view/context so the old wallpaper's Web/Network
  * processes die with it. The registry entry stays: it tracks the WebCtx,
  * not the view. Props/overrides/volume state are owned by the caller. */
@@ -2499,6 +2524,7 @@ static void web_detach_context(WebCtx *ctx) {
   ctx->view = NULL;
   for (int i = 0; i < 5; i++)
     g_main_context_iteration(NULL, FALSE);
+  web_sync_gdk_display();
   if (ctx->wctx)
     g_object_unref(ctx->wctx);
   ctx->wctx = NULL;
@@ -2823,6 +2849,7 @@ static void web_destroy(XWBackend *b) {
    * next daemon poll tick. */
   for (int i = 0; i < 5; i++)
     g_main_context_iteration(NULL, FALSE);
+  web_sync_gdk_display();
   if (ctx->wctx)
     g_object_unref(ctx->wctx);
   if (ctx->http)
