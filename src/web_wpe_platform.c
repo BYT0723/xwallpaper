@@ -196,6 +196,7 @@ struct _XWWpeDisplay {
   int explicit_wait_frames;
   int explicit_release_frames;
   int test_fail_present;
+  int test_fail_pixmap;
   int test_stall_render_fence;
   int test_stall_fd;
   EGLDisplay egl_dpy;
@@ -967,6 +968,11 @@ static void xw_wpe_submit_ready(XWWpeDisplay *display) {
       pp = &frame->next;
       continue;
     }
+    if (!display->direct_ok) {
+      *pp = frame->next;
+      xw_wpe_frame_release(display, frame, 0);
+      continue;
+    }
     if (!frame->render_ready)
       break;
     if (!c || !frame->view || !wpe_view_get_mapped(frame->view) ||
@@ -1153,6 +1159,15 @@ static int xw_wpe_render_direct(XWWpeDisplay *display, WPEView *view,
       return 0;
     }
     buffers[i] = fd;
+  }
+
+  if (display->test_fail_pixmap) {
+    display->test_fail_pixmap = 0;
+    for (guint32 i = 0; i < n_planes; i++)
+      close(buffers[i]);
+    xw_wpe_note_fallback(display, "DRI3 pixmap rejected");
+    xw_wpe_wait_close_fd(display, render_fd);
+    return 0;
   }
 
   xcb_connection_t *c = display->xcb;
@@ -1748,6 +1763,13 @@ const char *xw_wpe_display_fallback_reason(XWWpeDisplay *display) {
   return display ? display->fallback_reason : NULL;
 }
 
+int xw_wpe_display_pending_frames(XWWpeDisplay *display) {
+  int n = 0;
+  for (XWPendingFrame *f = display ? display->pending : NULL; f; f = f->next)
+    n++;
+  return n;
+}
+
 int xw_wpe_display_explicit_wait_frames(XWWpeDisplay *display) {
   return display ? g_atomic_int_get(&display->explicit_wait_frames) : 0;
 }
@@ -1761,7 +1783,51 @@ void xw_wpe_display_test_fail_next_present(XWWpeDisplay *display) {
     display->test_fail_present = 1;
 }
 
+void xw_wpe_display_test_fail_next_pixmap(XWWpeDisplay *display) {
+  if (display)
+    display->test_fail_pixmap = 1;
+}
+
 void xw_wpe_display_test_stall_next_render_fence(XWWpeDisplay *display) {
   if (display)
     display->test_stall_render_fence = 1;
+}
+
+int xw_wpe_display_test_queue_ready_frames(XWWpeDisplay *display, WPEView *view,
+                                           int count) {
+  if (!display || !display->xcb || !display->win || !view || count <= 0)
+    return -1;
+  xcb_connection_t *c = display->xcb;
+  int width = (int)display->win->width;
+  int height = (int)display->win->height;
+  uint8_t depth = (uint8_t)(display->win->has_argb ? 32 : 24);
+  for (int i = 0; i < count; i++) {
+    gsize stride = (gsize)width * 4;
+    GBytes *bytes = g_bytes_new_take(g_malloc0(stride * (gsize)height),
+                                     stride * (gsize)height);
+    WPEBuffer *buffer =
+        WPE_BUFFER(wpe_buffer_shm_new(WPE_DISPLAY(display), width, height,
+                                      WPE_PIXEL_FORMAT_ARGB8888, bytes,
+                                      (guint)stride));
+    g_bytes_unref(bytes);
+    if (!buffer)
+      return -1;
+    XWPendingFrame *frame = calloc(1, sizeof(*frame));
+    if (!frame) {
+      g_object_unref(buffer);
+      return -1;
+    }
+    frame->view = g_object_ref(view);
+    frame->buffer = buffer;
+    frame->pixmap = xcb_generate_id(c);
+    xcb_create_pixmap(c, depth, frame->pixmap, display->win->win,
+                      (uint16_t)width, (uint16_t)height);
+    frame->width = width;
+    frame->height = height;
+    frame->render_fd = -1;
+    frame->render_ready = 1;
+    xw_wpe_pending_append(display, frame);
+  }
+  xw_wpe_submit_ready(display);
+  return 0;
 }

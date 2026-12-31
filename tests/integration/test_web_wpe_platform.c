@@ -1,6 +1,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/Xpresent.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -105,6 +106,144 @@ static void pump_events(Display *dpy, XWWpeDisplay *display) {
   }
 }
 
+static int open_fd_count(void) {
+  DIR *d = opendir("/proc/self/fd");
+  if (!d)
+    return -1;
+  int count = 0;
+  struct dirent *ent;
+  while ((ent = readdir(d))) {
+    if (ent->d_name[0] != '.')
+      count++;
+  }
+  closedir(d);
+  return count;
+}
+
+static int lifecycle_case(void) {
+  unsetenv("XW_WEB_DISABLE_DRI3");
+  Display *dpy = XOpenDisplay(NULL);
+  if (!dpy) {
+    fprintf(stderr, "no X display\n");
+    return 1;
+  }
+  int screen = DefaultScreen(dpy);
+  Window root = RootWindow(dpy, screen);
+  Window win = XCreateSimpleWindow(dpy, root, 0, 0, 320, 240, 0,
+                                   BlackPixel(dpy, screen),
+                                   BlackPixel(dpy, screen));
+  XMapWindow(dpy, win);
+  XSync(dpy, False);
+
+  XWWindow xw = {0};
+  xw.dpy = dpy;
+  xw.root = root;
+  xw.win = win;
+  xw.screen = screen;
+  xw.width = 320;
+  xw.height = 240;
+  xw.visual = DefaultVisual(dpy, screen);
+
+  int baseline = -1;
+  int last_fds = -1;
+  int last_pending = -1;
+  int last_direct = -1;
+  int ok = 1;
+  for (int cycle = 0; cycle < 3; cycle++) {
+    XWWpeDisplay *display = xw_wpe_display_new(&xw, 320, 240, 0);
+    if (!display) {
+      fprintf(stderr, "lifecycle display failed\n");
+      ok = 0;
+      break;
+    }
+    WPEView *view = wpe_view_new(WPE_DISPLAY(display));
+    if (view) {
+      wpe_view_map(view);
+      xw_wpe_display_test_queue_ready_frames(display, view, 2);
+    }
+    xw_wpe_display_drain(display);
+    last_pending = xw_wpe_display_pending_frames(display);
+    last_direct = xw_wpe_display_direct_frames(display);
+    if (view)
+      g_object_unref(view);
+    g_object_unref(display);
+    XSync(dpy, False);
+    int fds = open_fd_count();
+    if (cycle == 0)
+      baseline = fds;
+    else if (fds != baseline) {
+      fprintf(stderr, "fd leak after lifecycle cycle %d: %d != %d\n", cycle,
+              fds, baseline);
+      ok = 0;
+    }
+    last_fds = fds;
+    if (!view || last_pending != 0) {
+      fprintf(stderr, "lifecycle teardown left pending=%d\n", last_pending);
+      ok = 0;
+    }
+  }
+  printf("case lifecycle: pending=%d direct=%d fds=%d baseline=%d\n",
+         last_pending, last_direct, last_fds, baseline);
+  XDestroyWindow(dpy, win);
+  XSync(dpy, False);
+  XCloseDisplay(dpy);
+  return ok ? 0 : 1;
+}
+
+static int submit_guard_case(void) {
+  unsetenv("XW_WEB_DISABLE_DRI3");
+  Display *dpy = XOpenDisplay(NULL);
+  if (!dpy) {
+    fprintf(stderr, "no X display\n");
+    return 1;
+  }
+  int screen = DefaultScreen(dpy);
+  Window root = RootWindow(dpy, screen);
+  Window win = XCreateSimpleWindow(dpy, root, 0, 0, 320, 240, 0,
+                                   BlackPixel(dpy, screen),
+                                   BlackPixel(dpy, screen));
+  XMapWindow(dpy, win);
+  XSync(dpy, False);
+
+  XWWindow xw = {0};
+  xw.dpy = dpy;
+  xw.root = root;
+  xw.win = win;
+  xw.screen = screen;
+  xw.width = 320;
+  xw.height = 240;
+  xw.visual = DefaultVisual(dpy, screen);
+
+  XWWpeDisplay *display = xw_wpe_display_new(&xw, 320, 240, 0);
+  if (!display) {
+    fprintf(stderr, "platform display failed\n");
+    XDestroyWindow(dpy, win);
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  WPEView *view = wpe_view_new(WPE_DISPLAY(display));
+  if (view) {
+    wpe_view_map(view);
+    xw_wpe_display_test_fail_next_present(display);
+    xw_wpe_display_test_queue_ready_frames(display, view, 2);
+  }
+  int pending = xw_wpe_display_pending_frames(display);
+  xw_wpe_display_drain(display);
+  int direct = xw_wpe_display_direct_frames(display);
+  const char *fallback = xw_wpe_display_fallback_reason(display);
+  printf("case guard: pending=%d direct=%d fallback=%s\n", pending, direct,
+         fallback ? fallback : "-");
+  int ok = view && pending == 0 && direct == 0 && fallback &&
+           strstr(fallback, "Present submission failed");
+  if (view)
+    g_object_unref(view);
+  g_object_unref(display);
+  XDestroyWindow(dpy, win);
+  XSync(dpy, False);
+  XCloseDisplay(dpy);
+  return ok ? 0 : 1;
+}
+
 static int run_case(int no_accel, int expect_dma, int disable_dri3, int fault) {
   if (disable_dri3)
     setenv("XW_WEB_DISABLE_DRI3", "1", 1);
@@ -153,6 +292,8 @@ static int run_case(int no_accel, int expect_dma, int disable_dri3, int fault) {
     xw_wpe_display_test_fail_next_present(display);
   else if (fault == 2)
     xw_wpe_display_test_stall_next_render_fence(display);
+  else if (fault == 3)
+    xw_wpe_display_test_fail_next_pixmap(display);
 
   GError *error = NULL;
   char *uri =
@@ -212,10 +353,11 @@ static int run_case(int no_accel, int expect_dma, int disable_dri3, int fault) {
   int explicit_wait = xw_wpe_display_explicit_wait_frames(display);
   int explicit_release = xw_wpe_display_explicit_release_frames(display);
   const char *case_name = no_accel ? "shm" : "dma";
-  const char *suffix = disable_dri3 ? "-no-dri3"
-                       : fault == 1 ? "-present-fail"
-                       : fault == 2 ? "-fence-timeout"
-                                    : "";
+  const char *suffix = disable_dri3   ? "-no-dri3"
+                       : fault == 1   ? "-present-fail"
+                       : fault == 2   ? "-fence-timeout"
+                       : fault == 3   ? "-pixmap-fail"
+                                      : "";
   printf("case %s%s: frames=%d dma=%d shm=%d direct=%d egl=%d timeouts=%d "
          "dri3=%d present=%d explicit=%d wait_fences=%d release_fences=%d "
          "fallback=%s pixel=%06lx\n",
@@ -291,8 +433,9 @@ static int run_case(int no_accel, int expect_dma, int disable_dri3, int fault) {
       fprintf(stderr, "fault case did not fall back to EGL\n");
       ok = 0;
     }
-    const char *want = fault == 1 ? "Present submission failed"
-                                  : "render fence timeout";
+    const char *want = fault == 1   ? "Present submission failed"
+                       : fault == 2 ? "render fence timeout"
+                                    : "DRI3 pixmap rejected";
     if (!fallback || !strstr(fallback, want)) {
       fprintf(stderr, "missing fault fallback reason (%s): %s\n", want,
               fallback ? fallback : "(null)");
@@ -343,6 +486,10 @@ static int run_case(int no_accel, int expect_dma, int disable_dri3, int fault) {
   }
 
   xw_wpe_display_drain(display);
+  if (xw_wpe_display_pending_frames(display) != 0) {
+    fprintf(stderr, "pending frames remain after drain\n");
+    ok = 0;
+  }
   g_object_unref(webview);
   g_object_unref(display);
   XDestroyWindow(dpy, win);
@@ -364,9 +511,9 @@ int main(void) {
                   XQueryExtension(probe, "Present", &opcode, &event, &error);
     XCloseDisplay(probe);
   }
-  int cases[5][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 1, 1, 0},
-                     {0, 1, 0, 1}, {0, 1, 0, 2}};
-  int ncases = have_direct ? 5 : 3;
+  int cases[6][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 1, 1, 0},
+                     {0, 1, 0, 1}, {0, 1, 0, 2}, {0, 1, 0, 3}};
+  int ncases = have_direct ? 6 : 3;
   for (int i = 0; i < ncases; i++) {
     pid_t pid = fork();
     if (pid < 0) {
@@ -382,6 +529,34 @@ int main(void) {
     int status = 0;
     if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
         WEXITSTATUS(status) != 0)
+      return 1;
+  }
+  pid_t lpid = fork();
+  if (lpid < 0)
+    return 1;
+  if (lpid == 0) {
+    int rc = lifecycle_case();
+    fflush(stdout);
+    fflush(stderr);
+    _exit(rc);
+  }
+  int lstatus = 0;
+  if (waitpid(lpid, &lstatus, 0) < 0 || !WIFEXITED(lstatus) ||
+      WEXITSTATUS(lstatus) != 0)
+    return 1;
+  if (have_direct) {
+    pid_t gpid = fork();
+    if (gpid < 0)
+      return 1;
+    if (gpid == 0) {
+      int rc = submit_guard_case();
+      fflush(stdout);
+      fflush(stderr);
+      _exit(rc);
+    }
+    int gstatus = 0;
+    if (waitpid(gpid, &gstatus, 0) < 0 || !WIFEXITED(gstatus) ||
+        WEXITSTATUS(gstatus) != 0)
       return 1;
   }
   return 0;

@@ -26,11 +26,15 @@ int xw_wpe_display_shm_frames(XWWpeDisplay *display);
 int xw_wpe_display_direct_frames(XWWpeDisplay *display);
 int xw_wpe_display_egl_frames(XWWpeDisplay *display);
 int xw_wpe_display_present_timeouts(XWWpeDisplay *display);
+int xw_wpe_display_pending_frames(XWWpeDisplay *display);
 const char *xw_wpe_display_fallback_reason(XWWpeDisplay *display);
 int xw_wpe_display_explicit_wait_frames(XWWpeDisplay *display);
 int xw_wpe_display_explicit_release_frames(XWWpeDisplay *display);
 void xw_wpe_display_test_fail_next_present(XWWpeDisplay *display);
+void xw_wpe_display_test_fail_next_pixmap(XWWpeDisplay *display);
 void xw_wpe_display_test_stall_next_render_fence(XWWpeDisplay *display);
+int xw_wpe_display_test_queue_ready_frames(XWWpeDisplay *display, WPEView *view,
+                                           int count);
 int xw_wpe_dri3_map_format(uint32_t drm_format, int window_argb, int *depth,
                            int *bpp);
 int xw_wpe_dri3_validate_layout(int width, int height, int n_planes,
