@@ -140,29 +140,40 @@ static int present_event_case(Display *dpy, int screen, Window win,
   int opcode = 0, event_base = 0, error_base = 0;
   if (!XPresentQueryExtension(dpy, &opcode, &event_base, &error_base))
     return 1;
+  int complete_ok = xw_wpe_display_present_complete_ok(display);
   Pixmap pixmap =
       XCreatePixmap(dpy, win, 16, 16, (unsigned)DefaultDepth(dpy, screen));
   XPresentPixmap(dpy, win, pixmap, 777, None, None, 0, 0, None, None, None,
                  PresentOptionNone, 0, 0, 0, NULL, 0);
   XSync(dpy, False);
-  int handled = 0;
+  int got_complete = 0, got_idle = 0;
   gint64 deadline = g_get_monotonic_time() + 1000000;
-  while (!handled && g_get_monotonic_time() < deadline) {
+  while ((!got_idle || (complete_ok && !got_complete)) &&
+         g_get_monotonic_time() < deadline) {
     while (XPending(dpy) > 0) {
       XEvent ev;
       XNextEvent(dpy, &ev);
-      if (xw_wpe_display_handle_xevent(display, &ev)) {
-        handled = 1;
-        break;
+      int handled = xw_wpe_display_handle_xevent(display, &ev);
+      if (handled && ev.type == GenericEvent) {
+        if (ev.xcookie.evtype == PresentCompleteNotify)
+          got_complete = 1;
+        else if (ev.xcookie.evtype == PresentIdleNotify)
+          got_idle = 1;
       }
     }
-    if (!handled)
+    if (!got_idle || (complete_ok && !got_complete))
       g_usleep(1000);
   }
   XFreePixmap(dpy, pixmap);
   XSync(dpy, False);
-  if (!handled) {
-    fprintf(stderr, "Present IdleNotify was not handled\n");
+  if (!got_idle ||
+      (complete_ok &&
+       (!got_complete || !xw_wpe_display_have_complete_msc(display)))) {
+    fprintf(stderr,
+            "Present Complete/Idle events were not handled (complete=%d "
+            "idle=%d msc=%d)\n",
+            got_complete, got_idle,
+            xw_wpe_display_have_complete_msc(display));
     return 0;
   }
   return 1;
@@ -307,6 +318,274 @@ static int submit_guard_case(void) {
            strstr(fallback, "Present submission failed");
   if (view)
     g_object_unref(view);
+  g_object_unref(display);
+  XDestroyWindow(dpy, win);
+  XSync(dpy, False);
+  XCloseDisplay(dpy);
+  return ok ? 0 : 1;
+}
+
+static int pacing_case(void) {
+  unsetenv("XW_WEB_DISABLE_DRI3");
+  Display *dpy = XOpenDisplay(NULL);
+  if (!dpy) {
+    fprintf(stderr, "no X display\n");
+    return 1;
+  }
+  int screen = DefaultScreen(dpy);
+  Window root = RootWindow(dpy, screen);
+  Window win = XCreateSimpleWindow(dpy, root, 0, 0, 320, 240, 0,
+                                   BlackPixel(dpy, screen),
+                                   BlackPixel(dpy, screen));
+  XMapWindow(dpy, win);
+  XSync(dpy, False);
+
+  XWWindow xw = {0};
+  xw.dpy = dpy;
+  xw.root = root;
+  xw.win = win;
+  xw.screen = screen;
+  xw.width = 320;
+  xw.height = 240;
+  xw.visual = DefaultVisual(dpy, screen);
+
+  XWWpeDisplay *display = xw_wpe_display_new(&xw, 320, 240, 0);
+  if (!display) {
+    fprintf(stderr, "platform display failed\n");
+    XDestroyWindow(dpy, win);
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  WPEView *view = wpe_view_new(WPE_DISPLAY(display));
+  if (!view) {
+    g_object_unref(display);
+    XDestroyWindow(dpy, win);
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  wpe_view_map(view);
+  int ok = 1;
+  if (!xw_wpe_display_present_complete_ok(display)) {
+    fprintf(stderr, "pacing complete selection unavailable\n");
+    ok = 0;
+  }
+  if (xw_wpe_display_test_queue_damage_frame(display, view, 10, 20, 30, 40) !=
+      0) {
+    fprintf(stderr, "failed to queue partial frame A\n");
+    ok = 0;
+  }
+  int expect_partial = xw_wpe_display_xfixes_ok(display) ? 0 : 1;
+  if (xw_wpe_display_pending_frames(display) != 1 ||
+      xw_wpe_display_submitted_frames(display) != 1 ||
+      xw_wpe_display_superseded_frames(display) != 0 ||
+      xw_wpe_display_last_target_msc(display) != 0 ||
+      xw_wpe_display_last_present_full(display) != expect_partial) {
+    fprintf(stderr,
+            "pacing A state wrong: pending=%d submitted=%d superseded=%d "
+            "target=%llu full=%d\n",
+            xw_wpe_display_pending_frames(display),
+            xw_wpe_display_submitted_frames(display),
+            xw_wpe_display_superseded_frames(display),
+            (unsigned long long)xw_wpe_display_last_target_msc(display),
+            xw_wpe_display_last_present_full(display));
+    ok = 0;
+  }
+  uint32_t serial_a = xw_wpe_display_last_submitted_serial(display);
+  if (!serial_a) {
+    fprintf(stderr, "pacing A was not submitted\n");
+    ok = 0;
+  }
+  if (!xw_wpe_display_handle_present_complete(
+          display, win, serial_a, 500, PresentCompleteKindPixmap)) {
+    fprintf(stderr, "complete handler rejected matching window\n");
+    ok = 0;
+  }
+  if (!xw_wpe_display_have_complete_msc(display) ||
+      xw_wpe_display_last_complete_msc(display) != 500 ||
+      xw_wpe_display_pending_frames(display) != 1 ||
+      xw_wpe_display_submitted_frames(display) != 1) {
+    fprintf(stderr, "complete A state wrong\n");
+    ok = 0;
+  }
+  if (xw_wpe_display_test_queue_damage_frame(display, view, 50, 60, 20, 20) !=
+      0) {
+    fprintf(stderr, "failed to queue partial frame B\n");
+    ok = 0;
+  }
+  uint32_t serial_b = xw_wpe_display_last_submitted_serial(display);
+  if (xw_wpe_display_pending_frames(display) != 2 ||
+      xw_wpe_display_submitted_frames(display) != 2 ||
+      xw_wpe_display_superseded_frames(display) != 0 ||
+      xw_wpe_display_last_target_msc(display) != 501 ||
+      xw_wpe_display_last_present_full(display) != expect_partial ||
+      serial_b == serial_a) {
+    fprintf(stderr,
+            "pacing B state wrong: pending=%d submitted=%d superseded=%d "
+            "target=%llu full=%d serial=%u/%u\n",
+            xw_wpe_display_pending_frames(display),
+            xw_wpe_display_submitted_frames(display),
+            xw_wpe_display_superseded_frames(display),
+            (unsigned long long)xw_wpe_display_last_target_msc(display),
+            xw_wpe_display_last_present_full(display), serial_a, serial_b);
+    ok = 0;
+  }
+  if (xw_wpe_display_test_queue_damage_frame(display, view, 70, 80, 10, 10) !=
+      0) {
+    fprintf(stderr, "failed to queue partial frame C\n");
+    ok = 0;
+  }
+  if (xw_wpe_display_pending_frames(display) != 3 ||
+      xw_wpe_display_submitted_frames(display) != 2 ||
+      xw_wpe_display_superseded_frames(display) != 0 ||
+      xw_wpe_display_last_submitted_serial(display) != serial_b) {
+    fprintf(stderr, "pacing C state wrong: pending=%d submitted=%d "
+                    "superseded=%d\n",
+            xw_wpe_display_pending_frames(display),
+            xw_wpe_display_submitted_frames(display),
+            xw_wpe_display_superseded_frames(display));
+    ok = 0;
+  }
+  if (xw_wpe_display_test_queue_damage_frame(display, view, 5, 5, 10, 10) !=
+      0) {
+    fprintf(stderr, "failed to queue partial frame D\n");
+    ok = 0;
+  }
+  if (xw_wpe_display_pending_frames(display) != 3 ||
+      xw_wpe_display_submitted_frames(display) != 2 ||
+      xw_wpe_display_superseded_frames(display) != 1 ||
+      xw_wpe_display_last_submitted_serial(display) != serial_b) {
+    fprintf(stderr, "pacing D state wrong: pending=%d submitted=%d "
+                    "superseded=%d\n",
+            xw_wpe_display_pending_frames(display),
+            xw_wpe_display_submitted_frames(display),
+            xw_wpe_display_superseded_frames(display));
+    ok = 0;
+  }
+  if (!xw_wpe_display_handle_present_idle(display, win, serial_a)) {
+    fprintf(stderr, "idle handler rejected matching window\n");
+    ok = 0;
+  }
+  if (xw_wpe_display_direct_frames(display) != 1 ||
+      xw_wpe_display_pending_frames(display) != 2 ||
+      xw_wpe_display_submitted_frames(display) != 1 ||
+      xw_wpe_display_last_submitted_serial(display) != serial_b ||
+      xw_wpe_display_last_target_msc(display) != 501) {
+    fprintf(stderr,
+            "pacing after idle A wrong: direct=%d pending=%d submitted=%d "
+            "target=%llu serial=%u/%u\n",
+            xw_wpe_display_direct_frames(display),
+            xw_wpe_display_pending_frames(display),
+            xw_wpe_display_submitted_frames(display),
+            (unsigned long long)xw_wpe_display_last_target_msc(display),
+            serial_b, xw_wpe_display_last_submitted_serial(display));
+    ok = 0;
+  }
+  if (!xw_wpe_display_handle_present_complete(
+          display, win, serial_b, 501, PresentCompleteKindPixmap)) {
+    fprintf(stderr, "complete handler rejected frame B\n");
+    ok = 0;
+  }
+  uint32_t serial_d = xw_wpe_display_last_submitted_serial(display);
+  if (xw_wpe_display_direct_frames(display) != 1 ||
+      xw_wpe_display_pending_frames(display) != 2 ||
+      xw_wpe_display_submitted_frames(display) != 2 ||
+      xw_wpe_display_last_target_msc(display) != 502 ||
+      xw_wpe_display_last_present_full(display) != 1 ||
+      serial_d == serial_b) {
+    fprintf(stderr,
+            "pacing after complete B wrong: direct=%d pending=%d submitted=%d "
+            "target=%llu full=%d serial=%u/%u\n",
+            xw_wpe_display_direct_frames(display),
+            xw_wpe_display_pending_frames(display),
+            xw_wpe_display_submitted_frames(display),
+            (unsigned long long)xw_wpe_display_last_target_msc(display),
+            xw_wpe_display_last_present_full(display), serial_b, serial_d);
+    ok = 0;
+  }
+  if (!xw_wpe_display_handle_present_idle(display, win, serial_b)) {
+    fprintf(stderr, "idle handler rejected frame B\n");
+    ok = 0;
+  }
+  if (xw_wpe_display_direct_frames(display) != 2 ||
+      xw_wpe_display_pending_frames(display) != 1 ||
+      xw_wpe_display_submitted_frames(display) != 1) {
+    fprintf(stderr, "pacing after idle B wrong\n");
+    ok = 0;
+  }
+  if (!xw_wpe_display_handle_present_idle(display, win, serial_d)) {
+    fprintf(stderr, "idle handler rejected frame D\n");
+    ok = 0;
+  }
+  if (xw_wpe_display_direct_frames(display) != 3 ||
+      xw_wpe_display_pending_frames(display) != 0 ||
+      xw_wpe_display_submitted_frames(display) != 0) {
+    fprintf(stderr, "pacing final state wrong: direct=%d pending=%d "
+                    "submitted=%d\n",
+            xw_wpe_display_direct_frames(display),
+            xw_wpe_display_pending_frames(display),
+            xw_wpe_display_submitted_frames(display));
+    ok = 0;
+  }
+  printf("case pacing: pending=%d direct=%d submitted=%d superseded=%d "
+         "target_msc=%llu full=%d\n",
+         xw_wpe_display_pending_frames(display),
+         xw_wpe_display_direct_frames(display),
+         xw_wpe_display_submitted_frames(display),
+         xw_wpe_display_superseded_frames(display),
+         (unsigned long long)xw_wpe_display_last_target_msc(display),
+         xw_wpe_display_last_present_full(display));
+  xw_wpe_display_drain(display);
+  if (xw_wpe_display_pending_frames(display) != 0)
+    ok = 0;
+  g_object_unref(view);
+  g_object_unref(display);
+  XDestroyWindow(dpy, win);
+  XSync(dpy, False);
+  XCloseDisplay(dpy);
+  return ok ? 0 : 1;
+}
+
+static int complete_fallback_case(void) {
+  unsetenv("XW_WEB_DISABLE_DRI3");
+  Display *dpy = XOpenDisplay(NULL);
+  if (!dpy) {
+    fprintf(stderr, "no X display\n");
+    return 1;
+  }
+  int screen = DefaultScreen(dpy);
+  Window root = RootWindow(dpy, screen);
+  Window win = XCreateSimpleWindow(dpy, root, 0, 0, 320, 240, 0,
+                                   BlackPixel(dpy, screen),
+                                   BlackPixel(dpy, screen));
+  XMapWindow(dpy, win);
+  XSync(dpy, False);
+
+  XWWindow xw = {0};
+  xw.dpy = dpy;
+  xw.root = root;
+  xw.win = win;
+  xw.screen = screen;
+  xw.width = 320;
+  xw.height = 240;
+  xw.visual = DefaultVisual(dpy, screen);
+
+  xw_wpe_display_test_fail_complete_select();
+  XWWpeDisplay *display = xw_wpe_display_new(&xw, 320, 240, 0);
+  if (!display) {
+    fprintf(stderr, "platform display failed\n");
+    XDestroyWindow(dpy, win);
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  int ok = !xw_wpe_display_present_complete_ok(display);
+  if (xw_wpe_display_handle_present_complete(
+          display, win, 123, 4242, PresentCompleteKindPixmap) != 1)
+    ok = 0;
+  if (xw_wpe_display_have_complete_msc(display))
+    ok = 0;
+  printf("case complete-fallback: complete_ok=%d\n",
+         xw_wpe_display_present_complete_ok(display));
+  xw_wpe_display_drain(display);
   g_object_unref(display);
   XDestroyWindow(dpy, win);
   XSync(dpy, False);
@@ -619,6 +898,19 @@ int main(void) {
       WEXITSTATUS(lstatus) != 0)
     return 1;
   if (have_direct) {
+    pid_t ppid = fork();
+    if (ppid < 0)
+      return 1;
+    if (ppid == 0) {
+      int rc = pacing_case();
+      fflush(stdout);
+      fflush(stderr);
+      _exit(rc);
+    }
+    int pstatus = 0;
+    if (waitpid(ppid, &pstatus, 0) < 0 || !WIFEXITED(pstatus) ||
+        WEXITSTATUS(pstatus) != 0)
+      return 1;
     pid_t gpid = fork();
     if (gpid < 0)
       return 1;
@@ -633,5 +925,18 @@ int main(void) {
         WEXITSTATUS(gstatus) != 0)
       return 1;
   }
+  pid_t cfpid = fork();
+  if (cfpid < 0)
+    return 1;
+  if (cfpid == 0) {
+    int rc = complete_fallback_case();
+    fflush(stdout);
+    fflush(stderr);
+    _exit(rc);
+  }
+  int cfstatus = 0;
+  if (waitpid(cfpid, &cfstatus, 0) < 0 || !WIFEXITED(cfstatus) ||
+      WEXITSTATUS(cfstatus) != 0)
+    return 1;
   return 0;
 }

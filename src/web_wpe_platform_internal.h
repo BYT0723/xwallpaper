@@ -56,6 +56,13 @@ struct _XWWpeDisplay {
   int present_opcode;
   XID present_eid;
   XWPendingFrame *pending;
+  int present_complete_ok;
+  int have_complete_msc;
+  uint64_t last_complete_msc;
+  uint64_t last_target_msc;
+  int last_present_full;
+  int superseded_frames;
+  uint32_t last_submitted_serial;
 };
 
 void xw_wpe_apply_system_settings(WPEDisplay *display);

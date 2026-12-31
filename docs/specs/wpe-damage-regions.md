@@ -72,7 +72,7 @@ fence watch, and explicit-sync release-fence handling.
   when the frame completes, is discarded before submission, or is torn down.
   If region creation fails, destroy any partial resource and submit that frame
   with the full-window `XCB_NONE` regions.
-- Keep the existing asynchronous FIFO submission, Present IdleNotify
+- Keep the existing bounded asynchronous submission, Present IdleNotify
   completion, explicit-sync fences, resize/hide discard rules, counters,
   diagnostics, and fallback behavior unchanged. No new CLI option or runtime
   configuration is introduced.
@@ -133,12 +133,11 @@ fence watch, and explicit-sync release-fence handling.
 
 ## Out of Scope (Deferred)
 
-- Coalescing, accumulating, or merging damage across queued or dropped frames.
+- Accumulating or merging damage rectangles across queued or dropped frames
+  (supersession promotes the surviving frame to full-window).
 - Damage-driven buffer allocation or partial rendering; WPE still supplies the
   frame buffer and its damage list.
 - Partial updates for EGL DMA-BUF or SHM presentation.
-- Present pacing, queue bounds, MSC scheduling, and superseded-frame coalescing
-  (`present-pacing`, which depends on this module).
 - Client-side scaling, rotation, format conversion, or color management.
 - Direct DRM/KMS scanout, Wayland web presentation, and multiple views per
   display/toplevel.

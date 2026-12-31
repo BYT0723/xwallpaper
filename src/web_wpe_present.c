@@ -25,6 +25,8 @@
 #define XW_DRM_FORMAT_XRGB8888 XW_FOURCC('X', 'R', '2', '4')
 #define XW_DRM_FORMAT_ARGB8888 XW_FOURCC('A', 'R', '2', '4')
 
+static int test_fail_complete_select;
+
 typedef struct XWPendingFrame XWPendingFrame;
 struct XWPendingFrame {
   struct XWPendingFrame *next;
@@ -32,6 +34,7 @@ struct XWPendingFrame {
   WPEBuffer *buffer;
   xcb_pixmap_t pixmap;
   xcb_xfixes_region_t region;
+  int force_full;
   xcb_sync_fence_t fence;
   uint32_t serial;
   int render_fd;
@@ -39,6 +42,7 @@ struct XWPendingFrame {
   guint render_timeout_source;
   int render_ready;
   int submitted;
+  int complete;
   int width;
   int height;
 };
@@ -176,8 +180,20 @@ static int xw_wpe_dri3_init(XWWpeDisplay *self) {
     return 0;
   }
   self->present_opcode = present_opcode;
-  self->present_eid =
-      XPresentSelectInput(dpy, self->win->win, PresentIdleNotifyMask);
+  XID eid = 0;
+  if (!test_fail_complete_select) {
+    eid = XPresentSelectInput(dpy, self->win->win,
+                              PresentIdleNotifyMask |
+                                  PresentCompleteNotifyMask);
+    if (eid)
+      self->present_complete_ok = 1;
+  }
+  test_fail_complete_select = 0;
+  if (!eid) {
+    eid = XPresentSelectInput(dpy, self->win->win, PresentIdleNotifyMask);
+    self->present_complete_ok = 0;
+  }
+  self->present_eid = eid;
   if (!self->present_eid) {
     xw_wpe_dri3_fail(self, "Present input selection failed");
     return 0;
@@ -331,6 +347,24 @@ static void xw_wpe_pending_append(XWWpeDisplay *display,
   *pp = frame;
 }
 
+static int xw_wpe_drop_unsubmitted(XWWpeDisplay *display) {
+  if (!display)
+    return 0;
+  int dropped = 0;
+  XWPendingFrame **pp = &display->pending;
+  while (*pp) {
+    XWPendingFrame *frame = *pp;
+    if (frame->submitted) {
+      pp = &frame->next;
+      continue;
+    }
+    *pp = frame->next;
+    xw_wpe_frame_release(display, frame, 0);
+    dropped++;
+  }
+  return dropped;
+}
+
 static void xw_wpe_submit_ready(XWWpeDisplay *display);
 
 static gboolean xw_wpe_render_fence_ready(gint fd, GIOCondition condition,
@@ -387,72 +421,91 @@ static void xw_wpe_submit_ready(XWWpeDisplay *display) {
   if (!display || !display->win || !display->win->dpy)
     return;
   xcb_connection_t *c = display->xcb;
-  int submitted = 0;
+  int submitted_count = 0;
+  int have_incomplete = 0;
+  XWPendingFrame *candidate = NULL;
+  XWPendingFrame **candidate_slot = NULL;
   XWPendingFrame **pp = &display->pending;
   while (*pp) {
     XWPendingFrame *frame = *pp;
     if (frame->submitted) {
+      submitted_count++;
+      if (!frame->complete)
+        have_incomplete = 1;
       pp = &frame->next;
       continue;
     }
-    if (!display->direct_ok) {
-      *pp = frame->next;
-      xw_wpe_frame_release(display, frame, 0);
-      continue;
-    }
-    if (!frame->render_ready)
-      break;
-    if (!c || !frame->view || !wpe_view_get_mapped(frame->view) ||
+    if (!display->direct_ok || !c || !frame->view ||
+        !wpe_view_get_mapped(frame->view) ||
         frame->width != (int)display->win->width ||
         frame->height != (int)display->win->height) {
       *pp = frame->next;
       xw_wpe_frame_release(display, frame, 0);
       continue;
     }
-    xcb_sync_fence_t fence = xcb_generate_id(c);
-    xcb_generic_error_t *err = xcb_request_check(
-        c, xcb_sync_create_fence_checked(c, display->win->win, fence, 0));
-    if (err) {
-      free(err);
-      xw_wpe_note_fallback(display, "Present fence creation failed");
-      display->direct_ok = 0;
-      *pp = frame->next;
-      xw_wpe_frame_release(display, frame, 0);
-      continue;
+    if (!candidate && frame->render_ready) {
+      candidate = frame;
+      candidate_slot = pp;
     }
-    uint32_t serial = ++display->direct_serial;
-    if (!serial)
-      serial = ++display->direct_serial;
-    int submit_failed = 0;
-    xcb_xfixes_region_t region = frame->region;
-    if (display->test_fail_present) {
-      display->test_fail_present = 0;
-      submit_failed = 1;
-    } else {
-      err = xcb_request_check(
-          c, xcb_present_pixmap_checked(
-                 c, display->win->win, frame->pixmap, serial, region, region,
-                 0, 0, XCB_NONE, XCB_NONE, fence, XCB_PRESENT_OPTION_NONE, 0,
-                 0, 0, 0, NULL));
-      submit_failed = err != NULL;
-      free(err);
-    }
-    if (submit_failed) {
-      xcb_sync_destroy_fence(c, fence);
-      xw_wpe_note_fallback(display, "Present submission failed");
-      display->direct_ok = 0;
-      *pp = frame->next;
-      xw_wpe_frame_release(display, frame, 0);
-      continue;
-    }
-    frame->fence = fence;
-    frame->serial = serial;
-    frame->submitted = 1;
-    submitted = 1;
     pp = &frame->next;
   }
-  if (submitted && c)
-    xcb_flush(c);
+  if (!candidate || submitted_count >= 2 || have_incomplete)
+    return;
+  xcb_sync_fence_t fence = xcb_generate_id(c);
+  xcb_generic_error_t *err = xcb_request_check(
+      c, xcb_sync_create_fence_checked(c, display->win->win, fence, 0));
+  if (err) {
+    free(err);
+    xw_wpe_note_fallback(display, "Present fence creation failed");
+    display->direct_ok = 0;
+    *candidate_slot = candidate->next;
+    xw_wpe_frame_release(display, candidate, 0);
+    xw_wpe_drop_unsubmitted(display);
+    return;
+  }
+  uint32_t serial = ++display->direct_serial;
+  if (!serial)
+    serial = ++display->direct_serial;
+  xcb_xfixes_region_t region = candidate->region;
+  if (candidate->force_full) {
+    if (region)
+      xcb_xfixes_destroy_region(c, region);
+    candidate->region = 0;
+    region = XCB_NONE;
+  }
+  uint64_t target_msc = 0;
+  if (display->present_complete_ok && display->have_complete_msc &&
+      display->last_complete_msc != UINT64_MAX)
+    target_msc = display->last_complete_msc + 1;
+  int submit_failed = 0;
+  if (display->test_fail_present) {
+    display->test_fail_present = 0;
+    submit_failed = 1;
+  } else {
+    err = xcb_request_check(
+        c, xcb_present_pixmap_checked(
+               c, display->win->win, candidate->pixmap, serial, region, region,
+               0, 0, XCB_NONE, XCB_NONE, fence, XCB_PRESENT_OPTION_NONE,
+               target_msc, 0, 0, 0, NULL));
+    submit_failed = err != NULL;
+    free(err);
+  }
+  if (submit_failed) {
+    xcb_sync_destroy_fence(c, fence);
+    xw_wpe_note_fallback(display, "Present submission failed");
+    display->direct_ok = 0;
+    *candidate_slot = candidate->next;
+    xw_wpe_frame_release(display, candidate, 0);
+    xw_wpe_drop_unsubmitted(display);
+    return;
+  }
+  candidate->fence = fence;
+  candidate->serial = serial;
+  candidate->submitted = 1;
+  display->last_target_msc = target_msc;
+  display->last_present_full = region == XCB_NONE;
+  display->last_submitted_serial = serial;
+  xcb_flush(c);
 }
 
 void xw_wpe_display_drain(XWWpeDisplay *display) {
@@ -474,10 +527,13 @@ void xw_wpe_display_drain(XWWpeDisplay *display) {
 
 int xw_wpe_display_present_event_match(XWWpeDisplay *display,
                                        const XEvent *ev) {
-  return display && ev && ev->type == GenericEvent &&
-         display->present_opcode &&
-         ev->xcookie.extension == display->present_opcode &&
-         ev->xcookie.evtype == PresentIdleNotify;
+  if (!display || !ev || ev->type != GenericEvent || !display->present_opcode ||
+      ev->xcookie.extension != display->present_opcode)
+    return 0;
+  if (ev->xcookie.evtype == PresentIdleNotify)
+    return 1;
+  return display->present_complete_ok &&
+         ev->xcookie.evtype == PresentCompleteNotify;
 }
 
 int xw_wpe_display_handle_present_idle(XWWpeDisplay *display, Window window,
@@ -492,6 +548,29 @@ int xw_wpe_display_handle_present_idle(XWWpeDisplay *display, Window window,
     *pp = found->next;
     xw_wpe_frame_release(display, found, 1);
   }
+  xw_wpe_submit_ready(display);
+  return 1;
+}
+
+int xw_wpe_display_handle_present_complete(XWWpeDisplay *display,
+                                           Window window, uint32_t serial,
+                                           uint64_t msc, uint8_t kind) {
+  if (!display || !display->win || display->win->win != window)
+    return 0;
+  if (display->present_complete_ok && kind == PresentCompleteKindPixmap) {
+    if (!display->have_complete_msc || msc >= display->last_complete_msc) {
+      display->last_complete_msc = msc;
+      display->have_complete_msc = 1;
+    }
+    for (XWPendingFrame *frame = display->pending; frame;
+         frame = frame->next) {
+      if (frame->submitted && frame->serial == serial) {
+        frame->complete = 1;
+        break;
+      }
+    }
+  }
+  xw_wpe_submit_ready(display);
   return 1;
 }
 
@@ -501,11 +580,19 @@ int xw_wpe_present_handle_xevent(XWWpeDisplay *display, XEvent *ev) {
   Display *dpy = display->win->dpy;
   int handled = 0;
   if (XGetEventData(dpy, &ev->xcookie)) {
-    XPresentIdleNotifyEvent *ie =
-        (XPresentIdleNotifyEvent *)ev->xcookie.data;
-    if (ie)
-      handled = xw_wpe_display_handle_present_idle(
-          display, ie->window, ie->serial_number);
+    if (ev->xcookie.evtype == PresentCompleteNotify) {
+      XPresentCompleteNotifyEvent *ce =
+          (XPresentCompleteNotifyEvent *)ev->xcookie.data;
+      if (ce)
+        handled = xw_wpe_display_handle_present_complete(
+            display, ce->window, ce->serial_number, ce->msc, ce->kind);
+    } else if (ev->xcookie.evtype == PresentIdleNotify) {
+      XPresentIdleNotifyEvent *ie =
+          (XPresentIdleNotifyEvent *)ev->xcookie.data;
+      if (ie)
+        handled = xw_wpe_display_handle_present_idle(
+            display, ie->window, ie->serial_number);
+    }
     XFreeEventData(dpy, &ev->xcookie);
   }
   return handled;
@@ -548,6 +635,21 @@ static xcb_xfixes_region_t xw_wpe_create_damage_region(
     return XCB_NONE;
   }
   return region;
+}
+
+static void xw_wpe_queue_frame(XWWpeDisplay *display, XWPendingFrame *frame,
+                               const WPERectangle *damage_rects,
+                               guint n_damage_rects) {
+  int dropped = xw_wpe_drop_unsubmitted(display);
+  if (dropped) {
+    g_atomic_int_add(&display->superseded_frames, dropped);
+    frame->force_full = 1;
+  }
+  if (!frame->force_full)
+    frame->region = xw_wpe_create_damage_region(
+        display, damage_rects, n_damage_rects, frame->width, frame->height);
+  xw_wpe_pending_append(display, frame);
+  xw_wpe_submit_ready(display);
 }
 
 static int xw_wpe_render_direct(XWWpeDisplay *display, WPEView *view,
@@ -660,8 +762,6 @@ static int xw_wpe_render_direct(XWWpeDisplay *display, WPEView *view,
   frame->render_ready = render_fd < 0;
   frame->width = width;
   frame->height = height;
-  frame->region = xw_wpe_create_damage_region(display, damage_rects,
-                                              n_damage_rects, width, height);
   if (render_fd >= 0) {
     frame->render_source = g_unix_fd_add_full(
         G_PRIORITY_DEFAULT, render_fd, G_IO_IN, xw_wpe_render_fence_ready,
@@ -675,10 +775,9 @@ static int xw_wpe_render_direct(XWWpeDisplay *display, WPEView *view,
           g_timeout_add(1000, xw_wpe_render_timeout, frame);
     }
   }
-  xw_wpe_pending_append(display, frame);
   if (had_render_fence)
     g_atomic_int_inc(&display->explicit_wait_frames);
-  xw_wpe_submit_ready(display);
+  xw_wpe_queue_frame(display, frame, damage_rects, n_damage_rects);
   return 1;
 }
 
@@ -853,12 +952,56 @@ int xw_wpe_display_pending_frames(XWWpeDisplay *display) {
   return n;
 }
 
+int xw_wpe_display_submitted_frames(XWWpeDisplay *display) {
+  int n = 0;
+  for (XWPendingFrame *f = display ? display->pending : NULL; f; f = f->next)
+    if (f->submitted)
+      n++;
+  return n;
+}
+
 int xw_wpe_display_explicit_wait_frames(XWWpeDisplay *display) {
   return display ? g_atomic_int_get(&display->explicit_wait_frames) : 0;
 }
 
 int xw_wpe_display_explicit_release_frames(XWWpeDisplay *display) {
   return display ? g_atomic_int_get(&display->explicit_release_frames) : 0;
+}
+
+int xw_wpe_display_present_complete_ok(XWWpeDisplay *display) {
+  return display ? display->present_complete_ok : 0;
+}
+
+int xw_wpe_display_xfixes_ok(XWWpeDisplay *display) {
+  return display ? display->xfixes_ok : 0;
+}
+
+int xw_wpe_display_have_complete_msc(XWWpeDisplay *display) {
+  return display ? display->have_complete_msc : 0;
+}
+
+uint64_t xw_wpe_display_last_complete_msc(XWWpeDisplay *display) {
+  return display ? display->last_complete_msc : 0;
+}
+
+uint64_t xw_wpe_display_last_target_msc(XWWpeDisplay *display) {
+  return display ? display->last_target_msc : 0;
+}
+
+int xw_wpe_display_last_present_full(XWWpeDisplay *display) {
+  return display ? display->last_present_full : 0;
+}
+
+int xw_wpe_display_superseded_frames(XWWpeDisplay *display) {
+  return display ? g_atomic_int_get(&display->superseded_frames) : 0;
+}
+
+uint32_t xw_wpe_display_last_submitted_serial(XWWpeDisplay *display) {
+  return display ? display->last_submitted_serial : 0;
+}
+
+void xw_wpe_display_test_fail_complete_select(void) {
+  test_fail_complete_select = 1;
 }
 
 void xw_wpe_display_test_fail_next_present(XWWpeDisplay *display) {
@@ -876,42 +1019,63 @@ void xw_wpe_display_test_stall_next_render_fence(XWWpeDisplay *display) {
     display->test_stall_render_fence = 1;
 }
 
-int xw_wpe_display_test_queue_ready_frames(XWWpeDisplay *display, WPEView *view,
-                                           int count) {
-  if (!display || !display->xcb || !display->win || !view || count <= 0)
-    return -1;
+static XWPendingFrame *xw_wpe_test_new_frame(XWWpeDisplay *display,
+                                             WPEView *view) {
   xcb_connection_t *c = display->xcb;
   int width = (int)display->win->width;
   int height = (int)display->win->height;
   uint8_t depth = (uint8_t)(display->win->has_argb ? 32 : 24);
-  for (int i = 0; i < count; i++) {
-    gsize stride = (gsize)width * 4;
-    GBytes *bytes = g_bytes_new_take(g_malloc0(stride * (gsize)height),
-                                     stride * (gsize)height);
-    WPEBuffer *buffer =
-        WPE_BUFFER(wpe_buffer_shm_new(WPE_DISPLAY(display), width, height,
-                                      WPE_PIXEL_FORMAT_ARGB8888, bytes,
-                                      (guint)stride));
-    g_bytes_unref(bytes);
-    if (!buffer)
-      return -1;
-    XWPendingFrame *frame = calloc(1, sizeof(*frame));
-    if (!frame) {
-      g_object_unref(buffer);
-      return -1;
-    }
-    frame->view = g_object_ref(view);
-    frame->buffer = buffer;
-    frame->pixmap = xcb_generate_id(c);
-    xcb_create_pixmap(c, depth, frame->pixmap, display->win->win,
-                      (uint16_t)width, (uint16_t)height);
-    frame->width = width;
-    frame->height = height;
-    frame->render_fd = -1;
-    frame->render_ready = 1;
-    xw_wpe_pending_append(display, frame);
+  gsize stride = (gsize)width * 4;
+  GBytes *bytes = g_bytes_new_take(g_malloc0(stride * (gsize)height),
+                                   stride * (gsize)height);
+  WPEBuffer *buffer =
+      WPE_BUFFER(wpe_buffer_shm_new(WPE_DISPLAY(display), width, height,
+                                    WPE_PIXEL_FORMAT_ARGB8888, bytes,
+                                    (guint)stride));
+  g_bytes_unref(bytes);
+  if (!buffer)
+    return NULL;
+  XWPendingFrame *frame = calloc(1, sizeof(*frame));
+  if (!frame) {
+    g_object_unref(buffer);
+    return NULL;
   }
-  xw_wpe_submit_ready(display);
+  frame->view = g_object_ref(view);
+  frame->buffer = buffer;
+  frame->pixmap = xcb_generate_id(c);
+  xcb_create_pixmap(c, depth, frame->pixmap, display->win->win,
+                    (uint16_t)width, (uint16_t)height);
+  frame->width = width;
+  frame->height = height;
+  frame->render_fd = -1;
+  frame->render_ready = 1;
+  return frame;
+}
+
+int xw_wpe_display_test_queue_ready_frames(XWWpeDisplay *display, WPEView *view,
+                                           int count) {
+  if (!display || !display->xcb || !display->win || !view || count <= 0)
+    return -1;
+  for (int i = 0; i < count; i++) {
+    XWPendingFrame *frame = xw_wpe_test_new_frame(display, view);
+    if (!frame)
+      return -1;
+    xw_wpe_queue_frame(display, frame, NULL, 0);
+  }
+  return 0;
+}
+
+int xw_wpe_display_test_queue_damage_frame(XWWpeDisplay *display,
+                                           WPEView *view, int x, int y,
+                                           int width, int height) {
+  if (!display || !display->xcb || !display->win || !view || width <= 0 ||
+      height <= 0)
+    return -1;
+  XWPendingFrame *frame = xw_wpe_test_new_frame(display, view);
+  if (!frame)
+    return -1;
+  WPERectangle rect = {.x = x, .y = y, .width = width, .height = height};
+  xw_wpe_queue_frame(display, frame, &rect, 1);
   return 0;
 }
 

@@ -33,8 +33,10 @@ to SHM.
 3. V1 supports the window visual/format combinations already used by the
    backend: DRM `XRGB8888` for a 24-bit visual and `ARGB8888` for a 32-bit
    ARGB visual. Unsupported formats or plane layouts fall back.
-4. Present submission is asynchronous: frames are queued in FIFO order and
-   completed by Present IdleNotify events. An X Sync idle fence remains per
+4. Present submission is asynchronous and event-driven: up to two submitted
+   frames may be in flight (one complete awaiting IdleNotify plus one queued
+   for the next refresh) while the latest unsubmitted frame may be coalesced;
+   CompleteNotify drives submission pacing. An X Sync idle fence remains per
    in-flight frame for safe teardown drain.
 5. WPE explicit sync is enabled when DRI3/Present direct presentation and EGL
    native-fence export (`EGL_ANDROID_native_fence_sync`) are available. A WPE
@@ -54,16 +56,22 @@ to SHM.
   1. Validate the buffer dimensions, format, visual/depth/bpp, plane count,
      strides, offsets, and fds.
   2. Create a DRI3 pixmap referencing the DMA-BUF planes/modifier.
-  3. Queue the frame in FIFO order to the wallpaper `XWWindow` for the full
-     window when the buffer dimensions match the window (mismatched sizes fall
-     back). If the buffer has a rendering fence, wait for the sync_file fd
-     asynchronously through a GLib fd watch before submitting `PresentPixmap`;
-     otherwise submit immediately when prior frames allow.
-  4. Submit `PresentPixmap` without blocking the main loop. Handle Present
-     IdleNotify through the XPresent GenericEvent path, destroy the pixmap
-     and idle fence, set an EGL native-fence release fence when explicit sync
-     is enabled, call `wpe_view_buffer_rendered` and
-     `wpe_view_buffer_released`, and increment counters.
+  3. Queue the frame in the direct pending path when the buffer dimensions
+     match the window (mismatched sizes fall back). Up to two submitted frames
+     may be in flight; superseded unsubmitted frames are released and promote
+     the surviving frame to full-window. If the buffer has a rendering fence,
+     wait for the sync_file fd asynchronously through a GLib fd watch before
+     submitting `PresentPixmap`; otherwise submit when CompleteNotify creates
+     the next pipeline slot.
+  4. Submit `PresentPixmap` without blocking the main loop, using the last
+     completed MSC + 1 as `target_msc` when CompleteNotify is available.
+     Handle CompleteNotify and IdleNotify through the XPresent GenericEvent
+     path; CompleteNotify marks the prior frame complete and triggers the next
+     submission, while on IdleNotify destroy the pixmap and idle fence, set an
+     EGL
+     native-fence release fence when explicit sync is enabled, call
+     `wpe_view_buffer_rendered` and `wpe_view_buffer_released`, and increment
+     counters.
   5. Increment both the DMA-BUF frame counter and a separate direct-frame
      counter. No client GLES draw or `eglSwapBuffers` occurs for that frame.
 - If capability detection, buffer validation, pixmap creation, or Present
@@ -154,18 +162,22 @@ to SHM.
   example metadata planes used by a modifier) only need a valid fd and stride.
 - The WPE buffer's fds are duplicated before `PixmapFromBuffers`, because XCB
   takes ownership of and closes the fds it sends.
-- Capability detection selects XPresent input for Present IdleNotify events and
-  stores the extension opcode. GenericEvent routing in `app.c`/`web.c` parses
-  the event cookie once and dispatches by window/serial, so multiple web
-  wallpapers do not consume each other's completion events.
+- Capability detection selects XPresent input for CompleteNotify and
+  IdleNotify events (falling back to IdleNotify-only if combined selection
+  fails) and stores the extension opcode. GenericEvent routing in
+  `app.c`/`web.c` parses the event cookie once and dispatches by window/serial,
+  so multiple web wallpapers do not consume each other's completion events.
 - Each pending frame keeps strong references to the WPE view and buffer, the
   DRI3 pixmap, an optional XFixes damage region, an X Sync idle fence, and
   (when waiting) the WPE rendering sync_file fd plus its GLib source. Partial
   damage from WPE is clipped and used for both Present valid/update areas when
   XFixes is available; missing or full-window damage falls back to `XCB_NONE`.
-  Completion or teardown removes the GLib source, closes any waiting fd,
-  destroys the idle fence/region/pixmap, sets the WPE release fence before
-  `wpe_view_buffer_released`, and unrefs the frame.
+  The direct queue keeps at most two submitted frames and one unsubmitted
+  latest frame; CompleteNotify advances the submitted pipeline and
+  superseding the unsubmitted frame releases it and forces the survivor to
+  full-window. Idle completion or teardown removes the GLib source, closes any
+  waiting fd, destroys the idle fence/region/pixmap, sets the WPE release
+  fence before `wpe_view_buffer_released`, and unrefs the frame.
 - WPE explicit sync advertises `use_explicit_sync` only when DRI3/Present
   direct presentation and `EGL_ANDROID_native_fence_sync` /
   `eglDupNativeFenceFDANDROID` are available and `--no-accel` is off.
@@ -176,11 +188,12 @@ to SHM.
   because it expects xshmfence, not sync_file.
 - Observability/testing coverage: `test_web_wpe_platform` runs SHM,
   normal DMA-BUF, and `XW_WEB_DISABLE_DRI3=1` cases on all servers; on a
-  direct-capable Xorg it also injects a Present submission failure and a
-  stalled rendering fence to verify fallback reasons, timeout accounting, and
-  release behavior. All cases assert direct/EGL/SHM counter invariants and
-  repeat resize and hide/show cycles. Existing DPMS/fullscreen-pause tests
-  cover pause/resume teardown paths.
+  direct-capable Xorg it also injects Present/pixmap failures, a stalled
+  rendering fence, and bounded pacing/coalescing with CompleteNotify MSC
+  fallback to verify reason reporting, timeout accounting, and release
+  behavior. All cases assert direct/EGL/SHM counter invariants and repeat
+  resize and hide/show cycles. Existing DPMS/fullscreen-pause tests cover
+  pause/resume teardown paths.
 - Verified under Xvfb: direct path stays disabled (`direct=0`, `explicit=0`)
   and EGL/SHM fallback passes all existing tests. Verified on the live Xorg
   session (DRI3 1.2 + Present): `test_web_wpe_platform` reports

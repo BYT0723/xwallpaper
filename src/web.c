@@ -3021,16 +3021,31 @@ static int web_handle_present_event(WebCtx *ctx, XEvent *ev) {
   if (!dpy)
     return 1;
   if (XGetEventData(dpy, &ev->xcookie)) {
-    XPresentIdleNotifyEvent *ie =
-        (XPresentIdleNotifyEvent *)ev->xcookie.data;
-    if (ie) {
-      for (int i = 0; i < g_nviews; i++) {
-        XWWpeDisplay *display =
-            g_views[i] ? g_views[i]->wpe_display : NULL;
-        if (display &&
-            xw_wpe_display_handle_present_idle(display, ie->window,
-                                               ie->serial_number))
-          break;
+    if (ev->xcookie.evtype == PresentCompleteNotify) {
+      XPresentCompleteNotifyEvent *ce =
+          (XPresentCompleteNotifyEvent *)ev->xcookie.data;
+      if (ce) {
+        for (int i = 0; i < g_nviews; i++) {
+          XWWpeDisplay *display =
+              g_views[i] ? g_views[i]->wpe_display : NULL;
+          if (display &&
+              xw_wpe_display_handle_present_complete(
+                  display, ce->window, ce->serial_number, ce->msc, ce->kind))
+            break;
+        }
+      }
+    } else if (ev->xcookie.evtype == PresentIdleNotify) {
+      XPresentIdleNotifyEvent *ie =
+          (XPresentIdleNotifyEvent *)ev->xcookie.data;
+      if (ie) {
+        for (int i = 0; i < g_nviews; i++) {
+          XWWpeDisplay *display =
+              g_views[i] ? g_views[i]->wpe_display : NULL;
+          if (display &&
+              xw_wpe_display_handle_present_idle(display, ie->window,
+                                                 ie->serial_number))
+            break;
+        }
       }
     }
     XFreeEventData(dpy, &ev->xcookie);
