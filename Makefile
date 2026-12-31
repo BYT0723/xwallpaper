@@ -49,7 +49,8 @@ DAEMON_OBJ := $(DAEMON_SRC:.c=.o)
 # ---- WPE WebKit platform (daemon-only) ----
 # Web wallpapers render through WPE WebKit + our own X11 WPEPlatform display.
 # The thin CLI never sees these flags or libs (check-client-libs guards that).
-WPE_PKGS := wpe-webkit-2.0 wpe-platform-2.0 egl glesv2
+WPE_PKGS := wpe-webkit-2.0 wpe-platform-2.0 egl glesv2 \
+            xcb-dri3 xcb-present xcb-sync x11-xcb xpresent
 WPE_CFLAGS := $(shell pkg-config --cflags $(WPE_PKGS))
 WPE_LIBS := $(shell pkg-config --libs $(WPE_PKGS))
 

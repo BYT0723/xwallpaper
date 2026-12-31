@@ -1069,6 +1069,14 @@ static int dispatch_key(XWWindow *win, XWBackend *b, XEvent *ev) {
 }
 
 int xw_app_handle_event(XWApp *app, XEvent *ev) {
+  if (app && ev && ev->type == GenericEvent) {
+    for (int i = 0; i < app->nwins; i++) {
+      if (app->backends[i] && app->backends[i]->on_event &&
+          app->backends[i]->on_event(app->backends[i], ev))
+        return 1;
+    }
+    return 0;
+  }
   if (app && app->dpy) {
     Window root = DefaultRootWindow(app->dpy);
     if (ev->xany.window == root) {

@@ -31,7 +31,7 @@ Desktop icons and conky stay clickable: pointer events on the wallpaper window a
 |---|---|
 | **Image** | imlib2 load/scale/tile — `fill`, `contain`, `stretch`, `tile` |
 | **Video** | libmpv embedded (hardware decode, loop, mute/volume, static rotation, forced frame rate) |
-| **Web** | WPE WebKit live page — direct EGL/DMA-BUF presentation on X11 (Wayland web deferred) |
+| **Web** | WPE WebKit live page — direct DRI3/Present or EGL DMA-BUF presentation on X11 (Wayland web deferred) |
 | **Web workaround** | `--no-accel` uses software SHM presentation instead of EGL/DMA-BUF |
 | **Web media** | MPRIS media integration for WE web wallpapers — title, artist, artwork, playback state and timeline (MPD via `mpdris2-rs`) |
 | **Targets** | primary output, `-m <output>` by xrandr name, `--all`, or an explicit `-g WxH+X+Y --name` rectangle |
@@ -79,7 +79,9 @@ sudo pacman -S --needed base-devel imlib2 mpv wpewebkit gdk-pixbuf2 json-c
 ```sh
 sudo apt install build-essential pkg-config \
   libimlib2-dev libmpv-dev libwpewebkit-2.0-dev \
-  libegl-dev libgles-dev libgdk-pixbuf-2.0-dev libjson-c-dev
+  libegl-dev libgles-dev libgdk-pixbuf-2.0-dev libjson-c-dev \
+  libx11-xcb-dev libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev \
+  libxpresent-dev
 ```
 
 > `libmpv-dev` is a standalone package and does not pull in the `mpv` player binary.
@@ -149,6 +151,10 @@ Web options:
   EGL/DMA-BUF. Use it for a wallpaper that flickers or when EGL presentation
   is unsuitable; it costs more CPU. The flag is stored with the wallpaper and
   survives a daemon restart.
+- `XW_WEB_DISABLE_DRI3=1` — force the web backend to skip DRI3/Present direct
+  presentation and use its EGL/SHM fallback. Useful for debugging and A/B
+  comparisons; the daemon logs the selected path, first fallback reason, and
+  frame totals on teardown.
 
 See `xwallpaper --help` for the full list.
 

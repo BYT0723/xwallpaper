@@ -1,4 +1,4 @@
-# Spec: WPE WebKit web backend (WPEPlatform + direct buffer presentation) — V1
+# Spec: WPE WebKit web backend (WPEPlatform + direct buffer presentation) — V2
 
 Status: implemented
 
@@ -22,9 +22,11 @@ The thin `xwallpaper` CLI must stay libc-only.
 2. WPEPlatform has no X11 or wlr-layer-shell built-in display, so the project
    owns a custom `WPEDisplay` / `WPEToplevel` / `WPEView` implementation bound
    to the existing `XWWindow`.
-3. V1 presents DMA-BUF by importing to an EGLImage and drawing to the existing
-   X11 window, with SHM fallback. Direct `linux-dmabuf` attach and zero-copy
-   scanout are deferred.
+3. DMA-BUF presentation uses DRI3 + Present directly when the X server and
+   buffer format/modifier are compatible, with the V1 EGLImage/X11 window
+   fallback and SHM fallback otherwise. WPE explicit sync is supported when
+   EGL native-fence export is available, with non-explicit fallback. Direct
+   DRM/KMS scanout remains deferred.
 4. One web view per wallpaper window; input method, clipboard, gamepad, and
    multiple views per toplevel are not required for noninteractive wallpapers.
 5. Recorded decision: Wayland web support is deferred until the X11 WPE path
@@ -137,17 +139,29 @@ non-obvious lifetime/sync rules.
 - Wayland web backend (WPE custom platform / layer-shell presentation and the
   current WebKitGTK/`gtk-layer-shell` web path): deferred until X11 is done;
   V1 removes the GTK web dependency and X11 is the only web platform.
-- Direct DMA-BUF/linux-dmabuf zero-copy attach, DRM/KMS scanout, explicit sync
-  fences, and multi-view toplevels.
+- DRM/KMS scanout and multi-view toplevels.
 - Input method, clipboard, gamepad, and full keyboard/internal-page input parity (basic pointer move/click/wheel is forwarded).
 
 ## Implementation Notes
 
-- Presentation path: option A. DMA-BUF frames are imported with
+- Presentation path: DRI3/Present (option B, delta
+  `docs/specs/wpe-dri3-present.md`) presents compatible `WPEBufferDMABuf`
+  frames as DRI3 pixmaps without client GLES draw/swap. Present submission is
+  asynchronous and FIFO, driven by XPresent IdleNotify; teardown drains idle
+  fences. WPE explicit sync watches rendering sync_file fds through GLib and
+  attaches signaled EGL native-fence release fds when
+  `EGL_ANDROID_native_fence_sync` is available. Unsupported formats,
+  modifiers, visuals, mismatched buffer sizes, or missing DRI3 >= 1.2 /
+  Present capability fall back to option A: DMA-BUF frames are imported with
   `wpe_buffer_import_to_egl_image()` and drawn with a small GLES2 shader into
   an EGL window surface created on the existing `XWWindow`; EGL config is
   matched to the window visual via `EGL_NATIVE_VISUAL_ID`. SHM frames use
-  `XPutImage` directly into the wallpaper window.
+  `XPutImage` directly into the wallpaper window. The daemon logs the selected
+  presentation path, first fallback reason, first direct frame, and final
+  frame/timeout counters; `XW_WEB_DISABLE_DRI3=1` forces the fallback path for
+  debugging and A/B tests. A stalled rendering fence or failed Present
+  submission disables the direct path, records a timeout/fallback reason, and
+  releases the buffer safely before falling back to EGL/SHM.
 - EGL display lifetime is process-wide: per-view displays share the EGLDisplay
   and never call `eglTerminate()` on teardown, so WPE WebKit's renderer can
   switch views and support multiple simultaneous web windows.
@@ -181,11 +195,16 @@ non-obvious lifetime/sync rules.
   ~9.0% + `WebKitWebProcess` ~15.1% (total ~24.1%); WPE `xwallpaperd` ~3.9% +
   `WPEWebProcess` ~18.0% (total ~21.8%). An isolated static web wallpaper under
   Xvfb measured 0.00% daemon-tree idle CPU.
+- Option B benchmark against Option A on the live Xorg + GPU session with
+  DWM/picom (`bd2-stage`, isolated XDG dirs, 60s averages): at 2560x1440,
+  Option A `xwallpaperd` 4.05% / WPE 15.46% / total 19.53% vs Option B 3.53% /
+  15.51% / 19.05%; at 1920x1080, 3.80% / 14.93% / 18.73% vs 3.57% / 15.11% /
+  18.68%; at 3840x2160, 4.05% / 18.80% / 22.85% vs 3.63% / 18.85% / 22.48%.
+  All runs had zero Present/fence timeouts; detailed counts are in
+  `docs/specs/wpe-dri3-present.md`.
 
 ## Open Questions
 
 - EGL config/visual compatibility with non-default/ARGB X11 visuals on live
   compositors: default 24-bit visual is verified on Xvfb; unsupported visuals
   fall back to SHM.
-- Direct linux-dmabuf/DRI3 Present (option B) is deferred until after option A
-  is benchmarked.

@@ -17,6 +17,12 @@
 
 static Display *shared_dpy = NULL;
 
+static int ignore_x_error(Display *dpy, XErrorEvent *ev) {
+  (void)dpy;
+  (void)ev;
+  return 0;
+}
+
 /* XOpenDisplay() binds the socket to the lowest free fd. libmpv closes fd 0
  * whenever stdin is not a tty (its terminal setup), so a display opened after
  * mpv ran can land on fd 0 and die on mpv's next close(): Xlib then reports
@@ -315,11 +321,12 @@ static Window find_desktop_layer(Display *dpy, Window root) {
       XFree(children);
     return 0;
   }
+  XErrorHandler old_handler = XSetErrorHandler(ignore_x_error);
   for (unsigned int i = 0; i < n; i++) {
     /* skip our own wallpaper windows: they are also DESKTOP type but must
      * never be treated as the layer to nest under (would nest window 2
      * inside window 1 and hide it). Identified by WM_CLASS. */
-    XClassHint hint;
+    XClassHint hint = {0};
     if (XGetClassHint(dpy, children[i], &hint)) {
       int is_ours = hint.res_class &&
                     strcmp(hint.res_class, "xwallpaper") == 0;
@@ -346,6 +353,8 @@ static Window find_desktop_layer(Display *dpy, Window root) {
       buf = NULL;
     }
   }
+  XSync(dpy, False);
+  XSetErrorHandler(old_handler);
   if (children)
     XFree(children);
   return desktop;
@@ -366,25 +375,28 @@ static Window resolve_root_for_vroot(Display *dpy, int screen) {
       XFree(children);
     return root;
   }
+  Window result = root;
+  XErrorHandler old_handler = XSetErrorHandler(ignore_x_error);
   for (unsigned int i = 0; i < n; i++) {
     if (XGetWindowProperty(dpy, children[i], ATOM(__SWM_VROOT),
                            0, 1, False, XA_WINDOW,
                            &type, &format, &nitems, &bytes, &buf) == Success &&
         type == XA_WINDOW && nitems > 0) {
-      Window vroot = *(Window *)buf;
+      result = *(Window *)buf;
       XFree(buf);
-      if (children)
-        XFree(children);
-      return vroot;
+      buf = NULL;
+      break;
     }
     if (buf) {
       XFree(buf);
       buf = NULL;
     }
   }
+  XSync(dpy, False);
+  XSetErrorHandler(old_handler);
   if (children)
     XFree(children);
-  return root;
+  return result;
 }
 
 /* ---- window creation ---- */

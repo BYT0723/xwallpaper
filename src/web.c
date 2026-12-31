@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <X11/Xlib.h>
+#include <X11/extensions/Xpresent.h>
 #include <wpe/webkit.h>
 #include <wpe/wpe-platform.h>
 #include <jsc/jsc.h>
@@ -2691,6 +2692,8 @@ static void web_detach_context(WebCtx *ctx) {
   if (!ctx)
     return;
   web_terminate(ctx);
+  if (ctx->wpe_display)
+    xw_wpe_display_drain(ctx->wpe_display);
   g_clear_object(&ctx->view);
   for (int i = 0; i < 5; i++)
     g_main_context_iteration(NULL, FALSE);
@@ -2974,6 +2977,8 @@ static void web_destroy(XWBackend *b) {
   ctx->dead = 1;
   web_reg_remove(ctx);
   web_terminate(ctx);
+  if (ctx->wpe_display)
+    xw_wpe_display_drain(ctx->wpe_display);
   g_clear_object(&ctx->view);
   {
     char key[2048];
@@ -2997,10 +3002,48 @@ static void web_destroy(XWBackend *b) {
   free(ctx);
 }
 
+static int web_handle_present_event(WebCtx *ctx, XEvent *ev) {
+  if (!ev || ev->type != GenericEvent)
+    return 0;
+  int matches = 0;
+  for (int i = 0; i < g_nviews; i++) {
+    if (g_views[i] && g_views[i]->wpe_display &&
+        xw_wpe_display_present_event_match(g_views[i]->wpe_display, ev)) {
+      matches = 1;
+      break;
+    }
+  }
+  if (!matches)
+    return 0;
+  Display *dpy = ev->xcookie.display;
+  if (!dpy)
+    dpy = ctx->win->dpy;
+  if (!dpy)
+    return 1;
+  if (XGetEventData(dpy, &ev->xcookie)) {
+    XPresentIdleNotifyEvent *ie =
+        (XPresentIdleNotifyEvent *)ev->xcookie.data;
+    if (ie) {
+      for (int i = 0; i < g_nviews; i++) {
+        XWWpeDisplay *display =
+            g_views[i] ? g_views[i]->wpe_display : NULL;
+        if (display &&
+            xw_wpe_display_handle_present_idle(display, ie->window,
+                                               ie->serial_number))
+          break;
+      }
+    }
+    XFreeEventData(dpy, &ev->xcookie);
+  }
+  return 1;
+}
+
 static int web_on_event(XWBackend *b, XEvent *ev) {
   WebCtx *ctx = (WebCtx *)(b ? b->priv : NULL);
   if (!ctx || !ctx->win || !ev)
     return 0;
+  if (ev->type == GenericEvent)
+    return web_handle_present_event(ctx, ev);
   if (ev->type == ConfigureNotify) {
     ctx->win->width = (unsigned int)ev->xconfigure.width;
     ctx->win->height = (unsigned int)ev->xconfigure.height;

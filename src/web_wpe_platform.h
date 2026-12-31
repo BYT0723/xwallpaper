@@ -3,6 +3,8 @@
 
 #include <wpe/wpe-platform.h>
 
+#include <stdint.h>
+
 #include "x11.h"
 
 typedef struct _XWWpeDisplay XWWpeDisplay;
@@ -11,10 +13,28 @@ XWWpeDisplay *xw_wpe_display_new(XWWindow *win, int width, int height,
                                  int no_accel);
 void xw_wpe_display_resize(XWWpeDisplay *display, int width, int height);
 void xw_wpe_display_set_visible(XWWpeDisplay *display, int visible);
+void xw_wpe_display_drain(XWWpeDisplay *display);
 int xw_wpe_display_visible(XWWpeDisplay *display);
 int xw_wpe_display_handle_xevent(XWWpeDisplay *display, XEvent *ev);
+int xw_wpe_display_present_event_match(XWWpeDisplay *display,
+                                       const XEvent *ev);
+int xw_wpe_display_handle_present_idle(XWWpeDisplay *display, Window window,
+                                       uint32_t serial);
 int xw_wpe_display_frames(XWWpeDisplay *display);
 int xw_wpe_display_dma_frames(XWWpeDisplay *display);
 int xw_wpe_display_shm_frames(XWWpeDisplay *display);
+int xw_wpe_display_direct_frames(XWWpeDisplay *display);
+int xw_wpe_display_egl_frames(XWWpeDisplay *display);
+int xw_wpe_display_present_timeouts(XWWpeDisplay *display);
+const char *xw_wpe_display_fallback_reason(XWWpeDisplay *display);
+int xw_wpe_display_explicit_wait_frames(XWWpeDisplay *display);
+int xw_wpe_display_explicit_release_frames(XWWpeDisplay *display);
+void xw_wpe_display_test_fail_next_present(XWWpeDisplay *display);
+void xw_wpe_display_test_stall_next_render_fence(XWWpeDisplay *display);
+int xw_wpe_dri3_map_format(uint32_t drm_format, int window_argb, int *depth,
+                           int *bpp);
+int xw_wpe_dri3_validate_layout(int width, int height, int n_planes,
+                                const int *fds, const uint32_t *strides,
+                                const uint32_t *offsets);
 
 #endif

@@ -7,6 +7,7 @@
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -206,6 +207,62 @@ static void test_display_avoids_low_fds(void) {
   }
 }
 
+/* A window listed by XQueryTree can disappear before its properties are
+ * queried. The stale child must not hit the default Xlib error handler. */
+static Display *stale_dpy;
+static Window stale_client;
+static int stale_destroyed;
+
+static int destroy_stale_after_call(Display *dpy) {
+  if (!stale_destroyed && dpy == stale_dpy) {
+    stale_destroyed = 1;
+    if (stale_client)
+      XDestroyWindow(stale_dpy, stale_client);
+    XSync(stale_dpy, False);
+  }
+  return 0;
+}
+
+static void test_create_window_ignores_vanished_child(void) {
+  TEST_BEGIN("window creation ignores root children destroyed mid-scan");
+  XWError err;
+  memset(&err, 0, sizeof(err));
+  Display *dpy = xw_x11_open_display(&err);
+  TEST_CHECK(dpy != NULL);
+  if (!dpy)
+    return;
+
+  stale_dpy = dpy;
+  stale_destroyed = 0;
+  stale_client = XCreateSimpleWindow(dpy, DefaultRootWindow(dpy), 0, 0, 16,
+                                     16, 0, 0, 0);
+  XClassHint ch = {"stale", "stale"};
+  XSetClassHint(dpy, stale_client, &ch);
+  XSync(dpy, False);
+
+  XWConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.target = XW_TARGET_GEOM;
+  cfg.have_geom = 1;
+  cfg.geom_x = 0;
+  cfg.geom_y = 0;
+  cfg.geom_w = 200;
+  cfg.geom_h = 150;
+  int (*old_after)(Display *) =
+      XSetAfterFunction(dpy, destroy_stale_after_call);
+  XWWindow *win = xw_x11_create_window(dpy, &cfg, 0, 0, 200, 150, &err);
+  XSetAfterFunction(dpy, old_after);
+  TEST_CHECK_EQ_INT(stale_destroyed, 1);
+  TEST_CHECK(win != NULL);
+  if (win)
+    xw_x11_destroy_window(win);
+  if (!stale_destroyed)
+    XDestroyWindow(dpy, stale_client);
+  stale_client = 0;
+  stale_dpy = NULL;
+  XSync(dpy, False);
+}
+
 int main(void) {
   TEST_SUITE("x11 integration (Xvfb)");
   test_open_display();
@@ -214,5 +271,6 @@ int main(void) {
   test_create_window();
   test_two_windows_siblings();
   test_display_avoids_low_fds();
+  test_create_window_ignores_vanished_child();
   TEST_SUMMARY();
 }

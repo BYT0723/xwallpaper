@@ -1,6 +1,8 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/extensions/Xpresent.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <wpe/webkit.h>
@@ -8,7 +10,106 @@
 
 #include "../../src/web_wpe_platform.h"
 
-static int run_case(int no_accel, int expect_dma) {
+#define DRM_XRGB8888 0x34325258u
+#define DRM_ARGB8888 0x34325241u
+
+static int direct_validate_cases(void) {
+  int depth = 0, bpp = 0;
+  if (xw_wpe_dri3_map_format(DRM_XRGB8888, 0, &depth, &bpp) != 0 ||
+      depth != 24 || bpp != 32)
+    return 0;
+  if (xw_wpe_dri3_map_format(DRM_ARGB8888, 1, &depth, &bpp) != 0 ||
+      depth != 32 || bpp != 32)
+    return 0;
+  if (xw_wpe_dri3_map_format(DRM_ARGB8888, 0, &depth, &bpp) == 0)
+    return 0;
+  if (xw_wpe_dri3_map_format(DRM_XRGB8888, 1, &depth, &bpp) == 0)
+    return 0;
+  if (xw_wpe_dri3_map_format(0x34324258u, 0, &depth, &bpp) == 0)
+    return 0;
+
+  int fds[4] = {3, 4, 5, 6};
+  uint32_t strides[4] = {1280, 1280, 1280, 1280};
+  uint32_t offsets[4] = {0, 0, 0, 0};
+  if (xw_wpe_dri3_validate_layout(320, 200, 1, fds, strides, offsets) != 0)
+    return 0;
+  if (xw_wpe_dri3_validate_layout(320, 200, 4, fds, strides, offsets) != 0)
+    return 0;
+  strides[1] = 512;
+  offsets[1] = 393216;
+  if (xw_wpe_dri3_validate_layout(320, 200, 2, fds, strides, offsets) != 0)
+    return 0;
+  strides[1] = 1280;
+  offsets[1] = 0;
+  if (xw_wpe_dri3_validate_layout(0, 200, 1, fds, strides, offsets) == 0)
+    return 0;
+  if (xw_wpe_dri3_validate_layout(320, 0, 1, fds, strides, offsets) == 0)
+    return 0;
+  if (xw_wpe_dri3_validate_layout(65536, 200, 1, fds, strides, offsets) == 0)
+    return 0;
+  if (xw_wpe_dri3_validate_layout(320, 200, 0, fds, strides, offsets) == 0)
+    return 0;
+  if (xw_wpe_dri3_validate_layout(320, 200, 5, fds, strides, offsets) == 0)
+    return 0;
+  fds[0] = -1;
+  if (xw_wpe_dri3_validate_layout(320, 200, 1, fds, strides, offsets) == 0)
+    return 0;
+  fds[0] = 3;
+  strides[0] = 1279;
+  if (xw_wpe_dri3_validate_layout(320, 200, 1, fds, strides, offsets) == 0)
+    return 0;
+  strides[0] = 0;
+  if (xw_wpe_dri3_validate_layout(320, 200, 1, fds, strides, offsets) == 0)
+    return 0;
+  return 1;
+}
+
+static int present_event_case(Display *dpy, int screen, Window win,
+                             XWWpeDisplay *display) {
+  int opcode = 0, event_base = 0, error_base = 0;
+  if (!XPresentQueryExtension(dpy, &opcode, &event_base, &error_base))
+    return 1;
+  Pixmap pixmap =
+      XCreatePixmap(dpy, win, 16, 16, (unsigned)DefaultDepth(dpy, screen));
+  XPresentPixmap(dpy, win, pixmap, 777, None, None, 0, 0, None, None, None,
+                 PresentOptionNone, 0, 0, 0, NULL, 0);
+  XSync(dpy, False);
+  int handled = 0;
+  gint64 deadline = g_get_monotonic_time() + 1000000;
+  while (!handled && g_get_monotonic_time() < deadline) {
+    while (XPending(dpy) > 0) {
+      XEvent ev;
+      XNextEvent(dpy, &ev);
+      if (xw_wpe_display_handle_xevent(display, &ev)) {
+        handled = 1;
+        break;
+      }
+    }
+    if (!handled)
+      g_usleep(1000);
+  }
+  XFreePixmap(dpy, pixmap);
+  XSync(dpy, False);
+  if (!handled) {
+    fprintf(stderr, "Present IdleNotify was not handled\n");
+    return 0;
+  }
+  return 1;
+}
+
+static void pump_events(Display *dpy, XWWpeDisplay *display) {
+  while (XPending(dpy) > 0) {
+    XEvent ev;
+    XNextEvent(dpy, &ev);
+    xw_wpe_display_handle_xevent(display, &ev);
+  }
+}
+
+static int run_case(int no_accel, int expect_dma, int disable_dri3, int fault) {
+  if (disable_dri3)
+    setenv("XW_WEB_DISABLE_DRI3", "1", 1);
+  else
+    unsetenv("XW_WEB_DISABLE_DRI3");
   Display *dpy = XOpenDisplay(NULL);
   if (!dpy) {
     fprintf(stderr, "no X display\n");
@@ -38,6 +139,20 @@ static int run_case(int no_accel, int expect_dma) {
     XCloseDisplay(dpy);
     return 1;
   }
+  int explicit_sync = wpe_display_use_explicit_sync(WPE_DISPLAY(display));
+  int opcode = 0, event = 0, xerr = 0;
+  int have_dri3 = XQueryExtension(dpy, "DRI3", &opcode, &event, &xerr);
+  int have_present =
+      XQueryExtension(dpy, "Present", &opcode, &event, &xerr);
+  int pixel_required =
+      !(disable_dri3 && have_dri3 && have_present) && fault == 0;
+  int present_ok = (no_accel || disable_dri3)
+                       ? 1
+                       : present_event_case(dpy, screen, win, display);
+  if (fault == 1)
+    xw_wpe_display_test_fail_next_present(display);
+  else if (fault == 2)
+    xw_wpe_display_test_stall_next_render_fence(display);
 
   GError *error = NULL;
   char *uri =
@@ -61,25 +176,52 @@ static int run_case(int no_accel, int expect_dma) {
 
   unsigned long pixel = 0;
   int ok = 0;
+  int reloaded = 0;
   for (int i = 0; i < 400; i++) {
     while (g_main_context_iteration(NULL, FALSE))
       ;
+    pump_events(dpy, display);
     XSync(dpy, False);
     XImage *img = XGetImage(dpy, win, 5, 5, 1, 1, AllPlanes, ZPixmap);
     pixel = img ? XGetPixel(img, 0, 0) : 0;
     if (img)
       XDestroyImage(img);
-    if (pixel == 0x006699 && xw_wpe_display_frames(display) > 0) {
+    if (fault && !reloaded && xw_wpe_display_fallback_reason(display) &&
+        xw_wpe_display_direct_frames(display) == 0 &&
+        xw_wpe_display_egl_frames(display) == 0) {
+      webkit_web_view_reload(wv);
+      reloaded = 1;
+    }
+    if (xw_wpe_display_frames(display) > 0 &&
+        (!pixel_required || pixel == 0x006699) &&
+        (!fault || xw_wpe_display_egl_frames(display) >= 1)) {
       ok = 1;
       break;
     }
     g_usleep(10000);
   }
+  if (!present_ok)
+    ok = 0;
   int frames = xw_wpe_display_frames(display);
   int dma = xw_wpe_display_dma_frames(display);
   int shm = xw_wpe_display_shm_frames(display);
-  printf("case %s: frames=%d dma=%d shm=%d pixel=%06lx\n",
-         no_accel ? "shm" : "dma", frames, dma, shm, pixel);
+  int direct = xw_wpe_display_direct_frames(display);
+  int egl = xw_wpe_display_egl_frames(display);
+  int timeouts = xw_wpe_display_present_timeouts(display);
+  const char *fallback = xw_wpe_display_fallback_reason(display);
+  int explicit_wait = xw_wpe_display_explicit_wait_frames(display);
+  int explicit_release = xw_wpe_display_explicit_release_frames(display);
+  const char *case_name = no_accel ? "shm" : "dma";
+  const char *suffix = disable_dri3 ? "-no-dri3"
+                       : fault == 1 ? "-present-fail"
+                       : fault == 2 ? "-fence-timeout"
+                                    : "";
+  printf("case %s%s: frames=%d dma=%d shm=%d direct=%d egl=%d timeouts=%d "
+         "dri3=%d present=%d explicit=%d wait_fences=%d release_fences=%d "
+         "fallback=%s pixel=%06lx\n",
+         case_name, suffix, frames, dma, shm, direct, egl, timeouts,
+         have_dri3, have_present, explicit_sync, explicit_wait, explicit_release,
+         fallback ? fallback : "-", pixel);
   if (!ok || frames < 1) {
     fprintf(stderr, "render failed\n");
     g_object_unref(webview);
@@ -87,6 +229,75 @@ static int run_case(int no_accel, int expect_dma) {
     XDestroyWindow(dpy, win);
     XCloseDisplay(dpy);
     return 1;
+  }
+  if ((!have_dri3 || !have_present || no_accel) && direct != 0) {
+    fprintf(stderr, "direct path active when unavailable or --no-accel\n");
+    ok = 0;
+  }
+  if (explicit_sync &&
+      (!have_dri3 || !have_present || no_accel || disable_dri3)) {
+    fprintf(stderr, "explicit sync advertised without direct path\n");
+    ok = 0;
+  }
+  if (!explicit_sync && !no_accel && !disable_dri3 && have_dri3 &&
+      have_present) {
+    fprintf(stderr, "explicit sync not advertised for direct path\n");
+    ok = 0;
+  }
+  if (explicit_sync && direct > 0 &&
+      (explicit_wait < 1 || explicit_release < 1)) {
+    fprintf(stderr, "explicit sync fences were not used\n");
+    ok = 0;
+  }
+  if (direct + egl != dma) {
+    fprintf(stderr, "DMA frame counters do not add up: direct=%d egl=%d "
+                    "dma=%d\n",
+            direct, egl, dma);
+    ok = 0;
+  }
+  if (disable_dri3 && direct != 0) {
+    fprintf(stderr, "direct path active despite XW_WEB_DISABLE_DRI3\n");
+    ok = 0;
+  }
+  if (disable_dri3 && (!fallback || !strstr(fallback, "XW_WEB_DISABLE_DRI3"))) {
+    fprintf(stderr, "missing disable fallback reason: %s\n",
+            fallback ? fallback : "(null)");
+    ok = 0;
+  }
+  if (disable_dri3 && egl < 1) {
+    fprintf(stderr, "disabled direct path did not use EGL fallback\n");
+    ok = 0;
+  }
+  if (pixel_required && pixel != 0x006699) {
+    fprintf(stderr, "unexpected rendered pixel: %06lx\n", pixel);
+    ok = 0;
+  }
+  if (no_accel && egl != 0) {
+    fprintf(stderr, "no-accel unexpectedly used EGL frames\n");
+    ok = 0;
+  }
+  int expected_timeouts = fault == 2 ? 1 : 0;
+  if (timeouts != expected_timeouts) {
+    fprintf(stderr, "unexpected Present timeouts: %d (expected %d)\n",
+            timeouts, expected_timeouts);
+    ok = 0;
+  }
+  if (fault) {
+    if (direct != 0) {
+      fprintf(stderr, "fault case kept direct frames active: %d\n", direct);
+      ok = 0;
+    }
+    if (egl < 1) {
+      fprintf(stderr, "fault case did not fall back to EGL\n");
+      ok = 0;
+    }
+    const char *want = fault == 1 ? "Present submission failed"
+                                  : "render fence timeout";
+    if (!fallback || !strstr(fallback, want)) {
+      fprintf(stderr, "missing fault fallback reason (%s): %s\n", want,
+              fallback ? fallback : "(null)");
+      ok = 0;
+    }
   }
   if (expect_dma) {
     if (dma < 1 || shm != 0) {
@@ -104,6 +315,7 @@ static int run_case(int no_accel, int expect_dma) {
   for (int i = 0; i < 20; i++) {
     while (g_main_context_iteration(NULL, FALSE))
       ;
+    pump_events(dpy, display);
     g_usleep(10000);
   }
   if (!wpe_view || wpe_view_get_width(wpe_view) != 240 ||
@@ -111,17 +323,26 @@ static int run_case(int no_accel, int expect_dma) {
     fprintf(stderr, "resize did not reach WPE view\n");
     ok = 0;
   }
-  xw_wpe_display_set_visible(display, 0);
-  if (xw_wpe_display_visible(display) != 0) {
-    fprintf(stderr, "hide failed\n");
-    ok = 0;
-  }
-  xw_wpe_display_set_visible(display, 1);
-  if (!xw_wpe_display_visible(display)) {
-    fprintf(stderr, "show failed\n");
-    ok = 0;
+  for (int cycle = 0; cycle < 2; cycle++) {
+    xw_wpe_display_set_visible(display, 0);
+    if (xw_wpe_display_visible(display) != 0) {
+      fprintf(stderr, "hide failed\n");
+      ok = 0;
+    }
+    xw_wpe_display_set_visible(display, 1);
+    if (!xw_wpe_display_visible(display)) {
+      fprintf(stderr, "show failed\n");
+      ok = 0;
+    }
+    for (int i = 0; i < 20; i++) {
+      while (g_main_context_iteration(NULL, FALSE))
+        ;
+      pump_events(dpy, display);
+      g_usleep(10000);
+    }
   }
 
+  xw_wpe_display_drain(display);
   g_object_unref(webview);
   g_object_unref(display);
   XDestroyWindow(dpy, win);
@@ -131,15 +352,29 @@ static int run_case(int no_accel, int expect_dma) {
 }
 
 int main(void) {
-  int cases[2][2] = {{1, 0}, {0, 1}};
-  for (int i = 0; i < 2; i++) {
+  if (!direct_validate_cases()) {
+    fprintf(stderr, "direct format/layout validation failed\n");
+    return 1;
+  }
+  int have_direct = 0;
+  Display *probe = XOpenDisplay(NULL);
+  if (probe) {
+    int opcode = 0, event = 0, error = 0;
+    have_direct = XQueryExtension(probe, "DRI3", &opcode, &event, &error) &&
+                  XQueryExtension(probe, "Present", &opcode, &event, &error);
+    XCloseDisplay(probe);
+  }
+  int cases[5][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 1, 1, 0},
+                     {0, 1, 0, 1}, {0, 1, 0, 2}};
+  int ncases = have_direct ? 5 : 3;
+  for (int i = 0; i < ncases; i++) {
     pid_t pid = fork();
     if (pid < 0) {
       perror("fork");
       return 1;
     }
     if (pid == 0) {
-      int rc = run_case(cases[i][0], cases[i][1]);
+      int rc = run_case(cases[i][0], cases[i][1], cases[i][2], cases[i][3]);
       fflush(stdout);
       fflush(stderr);
       _exit(rc);
