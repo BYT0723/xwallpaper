@@ -57,8 +57,14 @@ Debug:      make DEBUG=1
 
 ## Project Structure
 
-- `src/web_wpe_platform.c/.h` — custom WPEPlatform types bound to the X11
-  `XWWindow` surface, buffer import/presentation, vblank/frame-sync observer.
+- `src/web_wpe_platform.c/.h` and `src/web_wpe_platform_internal.h` — custom
+  WPEPlatform display/view/input types bound to the X11 `XWWindow` surface,
+  vblank/frame-sync observer, and lifecycle.
+- `src/web_wpe_egl.c` — EGL X11 surface/context and DMA-BUF shader fallback.
+- `src/web_wpe_present.c` — DRI3/Present direct presentation, async pending
+  frames, explicit sync fences, and presentation counters.
+- `src/web_wpe_settings.c` — system locale, theme, animation, and contrast
+  settings forwarded to WPE.
 - `src/web.c` — port WebKitGTK calls to WPE WebKit equivalents; remove GTK/GDK
   window and `XReparentWindow`. The Wayland GTK/`gtk-layer-shell` web path is
   deferred with WPE Wayland.
