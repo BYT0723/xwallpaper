@@ -10,8 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <glib.h>
-#include <gtk/gtk.h>
-#include <webkit2/webkit2.h>
+#include <wpe/webkit.h>
 #include <jsc/jsc.h>
 
 #include <X11/Xlib.h>
@@ -21,41 +20,11 @@
 #include "../../src/backend.h"
 #include "../../src/backends.h"
 #include "../../src/x11.h"
+#include "../../src/web.h"
 #include "../../src/cli.h"
 
-static GtkWidget *find_web_toplevel(void) {
-  GList *tops = gtk_window_list_toplevels();
-  GtkWidget *found = NULL;
-  for (GList *l = tops; l; l = l->next) {
-    GList *ch = gtk_container_get_children(GTK_CONTAINER(l->data));
-    for (GList *c = ch; c; c = c->next) {
-      if (WEBKIT_IS_WEB_VIEW(c->data)) {
-        found = GTK_WIDGET(l->data);
-        break;
-      }
-    }
-    g_list_free(ch);
-    if (found)
-      break;
-  }
-  g_list_free(tops);
-  return found;
-}
-
-static GtkWidget *find_web_view(void) {
-  GtkWidget *top = find_web_toplevel();
-  if (!top)
-    return NULL;
-  GList *ch = gtk_container_get_children(GTK_CONTAINER(top));
-  GtkWidget *found = NULL;
-  for (GList *c = ch; c; c = c->next) {
-    if (WEBKIT_IS_WEB_VIEW(c->data)) {
-      found = GTK_WIDGET(c->data);
-      break;
-    }
-  }
-  g_list_free(ch);
-  return found;
+static WebKitWebView *find_web_view(void) {
+  return (WebKitWebView *)xw_web_view_for_tests(NULL);
 }
 
 /* Pump the GTK main context (the pattern the daemon uses) for up to secs. */
@@ -92,7 +61,7 @@ static void js_done_cb(GObject *o, GAsyncResult *r, gpointer ud) {
   out->done = 1;
 }
 
-static char *run_js_sync(GtkWidget *view, const char *script) {
+static char *run_js_sync(WebKitWebView *view, const char *script) {
   JsOut out;
   memset(&out, 0, sizeof(out));
   webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(view), script, -1,
@@ -106,18 +75,18 @@ static char *run_js_sync(GtkWidget *view, const char *script) {
 }
 
 /* Read an integer JS expression (-1 on error). */
-static int js_int(GtkWidget *view, const char *script) {
+static int js_int(WebKitWebView *view, const char *script) {
   char *s = run_js_sync(view, script);
   int n = s ? atoi(s) : -1;
   g_free(s);
   return n;
 }
 
-static int play_count_a(GtkWidget *view) {
+static int play_count_a(WebKitWebView *view) {
   return js_int(view, "String(window.__playsA)");
 }
 
-static int play_count_b(GtkWidget *view) {
+static int play_count_b(WebKitWebView *view) {
   return js_int(view, "String(window.__playsB)");
 }
 
@@ -179,7 +148,7 @@ static void test_web_dpms_freeze(void) {
   }
   TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (!view) {
     backend.destroy(&backend);
@@ -200,8 +169,7 @@ static void test_web_dpms_freeze(void) {
   /* freeze: window hidden, view hard-muted, media paused */
   backend.set_paused(&backend, 1);
   pump_gtk(dpy, 1);
-  GtkWidget *top = find_web_toplevel();
-  TEST_CHECK(top != NULL && !gtk_widget_get_visible(top));
+  TEST_CHECK(!xw_web_view_visible_for_tests(NULL));
   TEST_CHECK(webkit_web_view_get_is_muted(WEBKIT_WEB_VIEW(view)));
 
   /* thaw: presentation back, view unmuted, only the element that was
@@ -210,8 +178,7 @@ static void test_web_dpms_freeze(void) {
   int b_before = play_count_b(view);
   backend.set_paused(&backend, 0);
   pump_gtk(dpy, 1);
-  top = find_web_toplevel();
-  TEST_CHECK(top != NULL && gtk_widget_get_visible(top));
+  TEST_CHECK(xw_web_view_visible_for_tests(NULL));
   TEST_CHECK(!webkit_web_view_get_is_muted(WEBKIT_WEB_VIEW(view)));
   TEST_CHECK(play_count_a(view) > a_before);
   TEST_CHECK_EQ_INT(play_count_b(view), b_before);
@@ -222,12 +189,10 @@ static void test_web_dpms_freeze(void) {
   pump_gtk(dpy, 1);
   backend.set_paused(&backend, 1);
   pump_gtk(dpy, 1);
-  top = find_web_toplevel();
-  TEST_CHECK(top != NULL && !gtk_widget_get_visible(top));
+  TEST_CHECK(!xw_web_view_visible_for_tests(NULL));
   backend.set_paused(&backend, 0);
   pump_gtk(dpy, 1);
-  top = find_web_toplevel();
-  TEST_CHECK(top != NULL && gtk_widget_get_visible(top));
+  TEST_CHECK(xw_web_view_visible_for_tests(NULL));
   TEST_CHECK_EQ_INT(play_count_a(view), a_resumed);
   TEST_CHECK_EQ_INT(backend.control(&backend, "pause", "off", &ctl), 0);
   pump_gtk(dpy, 1);
@@ -237,8 +202,7 @@ static void test_web_dpms_freeze(void) {
   a_before = play_count_a(view);
   TEST_CHECK_EQ_INT(backend.control(&backend, "quiet", "on", &ctl), 0);
   pump_gtk(dpy, 1);
-  top = find_web_toplevel();
-  TEST_CHECK(top != NULL && gtk_widget_get_visible(top));
+  TEST_CHECK(xw_web_view_visible_for_tests(NULL));
   TEST_CHECK(webkit_web_view_get_is_muted(WEBKIT_WEB_VIEW(view)));
   TEST_CHECK_EQ_INT(js_int(view, "String(window.__a.__p?1:0)"), 0);
   TEST_CHECK_EQ_INT(backend.control(&backend, "quiet", "off", &ctl), 0);
@@ -263,8 +227,7 @@ static void test_web_dpms_freeze(void) {
   view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
-    top = find_web_toplevel();
-    TEST_CHECK(top != NULL && !gtk_widget_get_visible(top));
+    TEST_CHECK(!xw_web_view_visible_for_tests(NULL));
     TEST_CHECK(webkit_web_view_get_is_muted(WEBKIT_WEB_VIEW(view)));
   }
   backend.set_paused(&backend, 0);
@@ -276,16 +239,14 @@ static void test_web_dpms_freeze(void) {
   pump_gtk(dpy, 1);
   backend.set_paused(&backend, 1);
   pump_gtk(dpy, 1);
-  top = find_web_toplevel();
-  TEST_CHECK(top != NULL && !gtk_widget_get_visible(top));
+  TEST_CHECK(!xw_web_view_visible_for_tests(NULL));
   view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view)
     TEST_CHECK(webkit_web_view_get_is_muted(WEBKIT_WEB_VIEW(view)));
   backend.set_paused(&backend, 0);
   pump_gtk(dpy, 1);
-  top = find_web_toplevel();
-  TEST_CHECK(top != NULL && gtk_widget_get_visible(top));
+  TEST_CHECK(xw_web_view_visible_for_tests(NULL));
   view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
@@ -334,7 +295,7 @@ static void test_audio_context_pause(void) {
   opt.path = "tests/data/webdir";
   XWBackend backend = *xw_web_backend_new();
   TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     static const char page[] =

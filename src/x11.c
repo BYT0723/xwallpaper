@@ -439,7 +439,7 @@ XWWindow *xw_x11_create_window(Display *dpy, const XWConfig *cfg,
   attrs.background_pixel = BlackPixel(dpy, screen);
   attrs.event_mask = StructureNotifyMask | ExposureMask |
                      EnterWindowMask | LeaveWindowMask | PointerMotionMask |
-                     KeyPressMask;
+                     ButtonPressMask | ButtonReleaseMask | KeyPressMask;
 
   unsigned long mask = CWOverrideRedirect | CWBackPixel | CWEventMask;
 
@@ -529,12 +529,35 @@ static void forward_motion(Display *dpy, Window root,
   fake.xmotion.root = root;
   fake.xmotion.subwindow = None;
   fake.xmotion.time = time;
+  fake.xmotion.x = x_root;
+  fake.xmotion.y = y_root;
   fake.xmotion.x_root = x_root;
   fake.xmotion.y_root = y_root;
   fake.xmotion.state = state;
   fake.xmotion.is_hint = NotifyNormal;
   fake.xmotion.same_screen = True;
   XSendEvent(dpy, root, True, PointerMotionMask, &fake);
+}
+
+static void forward_button(Display *dpy, Window root,
+                           const XButtonEvent *src) {
+  XEvent fake;
+  memset(&fake, 0, sizeof(fake));
+  fake.xbutton.type = src->type;
+  fake.xbutton.window = root;
+  fake.xbutton.root = root;
+  fake.xbutton.subwindow = None;
+  fake.xbutton.time = src->time;
+  fake.xbutton.x = src->x_root;
+  fake.xbutton.y = src->y_root;
+  fake.xbutton.x_root = src->x_root;
+  fake.xbutton.y_root = src->y_root;
+  fake.xbutton.state = src->state;
+  fake.xbutton.button = src->button;
+  fake.xbutton.same_screen = True;
+  XSendEvent(dpy, root, True,
+             src->type == ButtonPress ? ButtonPressMask : ButtonReleaseMask,
+             &fake);
 }
 
 int xw_x11_handle_event(XWWindow *win, XEvent *ev) {
@@ -550,6 +573,11 @@ int xw_x11_handle_event(XWWindow *win, XEvent *ev) {
     XMotionEvent *motion = &ev->xmotion;
     forward_motion(win->dpy, win->root, motion->x_root, motion->y_root,
                    motion->state, motion->time);
+    return 1;
+  }
+  case ButtonPress:
+  case ButtonRelease: {
+    forward_button(win->dpy, win->root, &ev->xbutton);
     return 1;
   }
   default:

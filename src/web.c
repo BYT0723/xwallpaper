@@ -7,10 +7,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <gtk/gtk.h>
-#include <gdk/gdkx.h>
 #include <X11/Xlib.h>
-#include <webkit2/webkit2.h>
+#include <wpe/webkit.h>
+#include <wpe/wpe-platform.h>
 #include <jsc/jsc.h>
 
 #include "backend.h"
@@ -24,6 +23,7 @@
 #include "web_dir_scan.h"
 #include "web_http.h"
 #include "web_props.h"
+#include "web_wpe_platform.h"
 #include "x11.h"
 
 enum {
@@ -47,11 +47,10 @@ typedef struct {
 
 typedef struct {
   XWWindow *win;
-  struct XWWlWindow *wlwin; /* Wayland host window (NULL on X11) */
-  int is_wayland;           /* 1 when created via init_wl */
-  GtkWidget *window;  /* top-level GtkWindow holding the webview */
-  GtkWidget *view;
-  WebKitWebContext *wctx; /* per-wallpaper isolated context (ephemeral) */
+  XWWpeDisplay *wpe_display;
+  WebKitWebView *view;
+  WebKitWebContext *wctx;
+  WebKitNetworkSession *nsession;
   char *path;
   char root_dir[1024]; /* dir mode: absolute wallpaper root ("" when unused) */
   char entry[256];     /* dir mode: entry file, always index.html */
@@ -94,7 +93,7 @@ typedef struct {
 } WebCtx;
 
 /* Process-wide registry of live web wallpapers (main thread only:
- * attach/destroy/message-handler/push all run on the GTK main thread). */
+ * attach/destroy/message-handler/push all run on the GLib main thread). */
 static WebCtx **g_views = NULL;
 static int g_nviews = 0;
 static int web_eval_count;
@@ -187,35 +186,13 @@ void xw_web_we_tick(void) {
     xw_web_we_push(bins);
 }
 
-/* gtk_init runs at first web backend init (process-wide, idempotent) */
-static int gtk_initialized = 0;
-
-/* gtk_init_check() runs setlocale(LC_ALL, "") even when it fails, dropping the
- * process into the environment's numeric locale: mpv_create() then returns NULL
- * for anything but "C"/"C.UTF-8" (no video wallpaper) and the daemon's own
- * %g/atof output would use ",". Restore the C numeric locale on both paths. */
-static int web_gtk_ensure(XWError *err) {
-  if (gtk_initialized)
-    return 0;
-  int ok = gtk_init_check(NULL, NULL);
-  setlocale(LC_NUMERIC, "C");
-  if (!ok) {
-    XW_ERROR_SET(err, 1, "gtk_init_check failed");
-    return -1;
-  }
-  gtk_initialized = 1;
-  return 0;
-}
-
 static gboolean web_block_context_menu(WebKitWebView *view,
                                        WebKitContextMenu *menu,
-                                       GdkEvent *event,
                                        WebKitHitTestResult *hit,
                                        gpointer ud) {
   /* A wallpaper is not a browser: never pop the default context menu. */
   (void)view;
   (void)menu;
-  (void)event;
   (void)hit;
   (void)ud;
   return TRUE;
@@ -309,7 +286,7 @@ static const char *kStubJS =
     "setAllDevicesByImageData:function(){return true;}};"
     "})();";
 
-/* Runtime audio control. WebKitGTK has no volume API, so the page is driven
+/* Runtime audio control. WebKit has no volume API, so the page is driven
  * from inside: every media element is held at the master level, including
  * ones created later, and Web Audio graphs are rerouted through a master
  * GainNode (pages using AudioContext ignore element volume entirely). The
@@ -1309,11 +1286,10 @@ static int web_get_ctl(XWBackend *b, const char *name, char *out, size_t n) {
 }
 
 static void web_audio_message_cb(WebKitUserContentManager *ucm,
-                                 WebKitJavascriptResult *res, gpointer ud) {
+                                 JSCValue *value, gpointer ud) {
   (void)ucm;
+  (void)value;
   WebCtx *ctx = (WebCtx *)ud;
-  if (res)
-    webkit_javascript_result_unref(res);
   if (ctx)
     ctx->want_audio = 1;
   if (ctx)
@@ -1321,17 +1297,11 @@ static void web_audio_message_cb(WebKitUserContentManager *ucm,
 }
 
 static void web_media_message_cb(WebKitUserContentManager *ucm,
-                                 WebKitJavascriptResult *res, gpointer ud) {
+                                 JSCValue *value, gpointer ud) {
   WebCtx *ctx = (WebCtx *)ud;
-  char *kind = NULL;
+  char *kind = value ? jsc_value_to_string(value) : NULL;
   int idx = -1;
   (void)ucm;
-  if (res) {
-    JSCValue *v = webkit_javascript_result_get_js_value(res);
-    if (v)
-      kind = jsc_value_to_string(v);
-    webkit_javascript_result_unref(res);
-  }
   if (!ctx || !kind) {
     g_free(kind);
     return;
@@ -1639,20 +1609,14 @@ static void web_random_reply(WebCtx *ctx, int id, const char *url) {
  * native resolves the directory, picks a random matching file and replies
  * with an http URL (file:// is unreadable from an http-origin page). */
 static void web_random_message_cb(WebKitUserContentManager *ucm,
-                                  WebKitJavascriptResult *res, gpointer ud) {
+                                  JSCValue *value, gpointer ud) {
   WebCtx *ctx = (WebCtx *)ud;
-  char *msg = NULL;
+  char *msg = value ? jsc_value_to_string(value) : NULL;
   char *nl;
   char dir[4096];
   int id = 0, mid = -1, n = 0;
   char **files = NULL;
   (void)ucm;
-  if (res) {
-    JSCValue *v = webkit_javascript_result_get_js_value(res);
-    if (v)
-      msg = jsc_value_to_string(v);
-    webkit_javascript_result_unref(res);
-  }
   if (!ctx || !msg)
     goto out;
   nl = strchr(msg, '\n');
@@ -1739,15 +1703,18 @@ static void web_apply_wallpaper_policy(WebKitWebView *view, WebCtx *ctx) {
     webkit_user_content_manager_add_script(ucm, stub);
     webkit_user_script_unref(stub);
   }
-  webkit_user_content_manager_register_script_message_handler(ucm, "xwAudio");
   g_signal_connect(ucm, "script-message-received::xwAudio",
                    G_CALLBACK(web_audio_message_cb), ctx);
-  webkit_user_content_manager_register_script_message_handler(ucm, "xwMedia");
+  webkit_user_content_manager_register_script_message_handler(ucm, "xwAudio",
+                                                              NULL);
   g_signal_connect(ucm, "script-message-received::xwMedia",
                    G_CALLBACK(web_media_message_cb), ctx);
-  webkit_user_content_manager_register_script_message_handler(ucm, "xwRandom");
+  webkit_user_content_manager_register_script_message_handler(ucm, "xwMedia",
+                                                              NULL);
   g_signal_connect(ucm, "script-message-received::xwRandom",
                    G_CALLBACK(web_random_message_cb), ctx);
+  webkit_user_content_manager_register_script_message_handler(ucm, "xwRandom",
+                                                              NULL);
 }
 
 /* Per-wallpaper data dir: ~/.local/share/xwallpaper/web/<sha256 of root or
@@ -1791,6 +1758,154 @@ static int web_copy_file(const char *src, const char *dst) {
   return rc;
 }
 
+/* WPE WebKit stores localStorage per origin under
+ * storage/<hash>/<hash>/LocalStorage/localstorage.sqlite3 where <hash> is
+ * base64url(SHA256(origin + salt)) and origin is the serialized origin. */
+static gchar *web_storage_hash(const guchar *salt, gsize salt_len, int port) {
+  char origin[64];
+  snprintf(origin, sizeof(origin), "http://127.0.0.1:%d", port);
+  GChecksum *cs = g_checksum_new(G_CHECKSUM_SHA256);
+  if (!cs)
+    return NULL;
+  g_checksum_update(cs, (const guchar *)origin, (gssize)strlen(origin));
+  g_checksum_update(cs, salt, (gssize)salt_len);
+  guint8 digest[32];
+  gsize dlen = sizeof(digest);
+  g_checksum_get_digest(cs, digest, &dlen);
+  g_checksum_free(cs);
+  gchar *b64 = g_base64_encode(digest, dlen);
+  if (!b64)
+    return NULL;
+  for (char *p = b64; *p; p++) {
+    if (*p == '+')
+      *p = '-';
+    else if (*p == '/')
+      *p = '_';
+  }
+  size_t n = strlen(b64);
+  while (n > 0 && b64[n - 1] == '=')
+    b64[--n] = '\0';
+  return b64;
+}
+
+static int web_origin_block_port(const guint8 *data, gsize len, int *port) {
+  if (!data || len < 26 || !port)
+    return -1;
+  /* scheme="http", host="127.0.0.1", port type 1 + uint16 little-endian */
+  if (data[4] != 1 || memcmp(data + 5, "http", 4) != 0 ||
+      data[13] != 1 || memcmp(data + 14, "127.0.0.1", 9) != 0 ||
+      data[23] != 1)
+    return -1;
+  int p = data[24] | (data[25] << 8);
+  if (p < 1)
+    return -1;
+  *port = p;
+  return 0;
+}
+
+static int web_parse_origin_port(const guint8 *data, gsize len, int *port) {
+  return web_origin_block_port(data, len, port);
+}
+
+static int web_copy_storage_dir(const char *src, const char *dst) {
+  if (g_mkdir_with_parents(dst, 0700) != 0)
+    return -1;
+  GDir *d = g_dir_open(src, 0, NULL);
+  if (!d)
+    return -1;
+  int copied = 0;
+  const char *name;
+  while ((name = g_dir_read_name(d))) {
+    if (g_str_has_suffix(name, "-shm"))
+      continue;
+    char *s = g_build_filename(src, name, NULL);
+    char *t = g_build_filename(dst, name, NULL);
+    if (g_file_test(s, G_FILE_TEST_IS_REGULAR) && web_copy_file(s, t) == 0)
+      copied++;
+    g_free(s);
+    g_free(t);
+  }
+  g_dir_close(d);
+  return copied > 0 ? 0 : -1;
+}
+
+static int web_write_origin_patched(const char *src, const char *dst, int from,
+                                    int to) {
+  gchar *data = NULL;
+  gsize len = 0;
+  if (!g_file_get_contents(src, &data, &len, NULL))
+    return -1;
+  if (len < 26 || len % 26 != 0) {
+    g_free(data);
+    return -1;
+  }
+  for (gsize off = 0; off < len; off += 26) {
+    guint8 *block = (guint8 *)data + off;
+    int port = 0;
+    if (web_origin_block_port(block, 26, &port) != 0 || port != from) {
+      g_free(data);
+      return -1;
+    }
+    block[24] = (guint8)(to & 0xff);
+    block[25] = (guint8)((to >> 8) & 0xff);
+  }
+  char *tmp = g_strdup_printf("%s.tmp.%d", dst, (int)getpid());
+  int rc = -1;
+  if (g_file_set_contents(tmp, data, (gssize)len, NULL)) {
+    chmod(tmp, 0600);
+    if (rename(tmp, dst) == 0)
+      rc = 0;
+  }
+  if (rc != 0)
+    unlink(tmp);
+  g_free(tmp);
+  g_free(data);
+  return rc;
+}
+
+static int web_migrate_new_storage(const char *dir, int from, int to) {
+  char *salt_path = g_build_filename(dir, "storage", "salt", NULL);
+  gchar *salt = NULL;
+  gsize salt_len = 0;
+  int moved = 0;
+  if (!g_file_get_contents(salt_path, &salt, &salt_len, NULL) ||
+      salt_len == 0) {
+    g_free(salt_path);
+    g_free(salt);
+    return 0;
+  }
+  g_free(salt_path);
+  gchar *hfrom = web_storage_hash((const guchar *)salt, salt_len, from);
+  gchar *hto = web_storage_hash((const guchar *)salt, salt_len, to);
+  g_free(salt);
+  if (!hfrom || !hto)
+    goto out;
+  char *old_root = g_build_filename(dir, "storage", hfrom, hfrom, NULL);
+  char *new_root = g_build_filename(dir, "storage", hto, hto, NULL);
+  char *old_ls = g_build_filename(old_root, "LocalStorage", NULL);
+  char *new_ls = g_build_filename(new_root, "LocalStorage", NULL);
+  char *new_db = g_build_filename(new_ls, "localstorage.sqlite3", NULL);
+  char *old_origin = g_build_filename(old_root, "origin", NULL);
+  char *new_origin = g_build_filename(new_root, "origin", NULL);
+  if (!g_file_test(new_db, G_FILE_TEST_EXISTS) &&
+      g_file_test(old_ls, G_FILE_TEST_IS_DIR) &&
+      g_mkdir_with_parents(new_ls, 0700) == 0 &&
+      web_write_origin_patched(old_origin, new_origin, from, to) == 0 &&
+      web_copy_storage_dir(old_ls, new_ls) == 0)
+    moved = 1;
+  g_free(old_root);
+  g_free(new_root);
+  g_free(old_ls);
+  g_free(new_ls);
+  g_free(new_db);
+  g_free(old_origin);
+  g_free(new_origin);
+out:
+  g_free(hfrom);
+  g_free(hto);
+  return moved;
+}
+
 /* Newest flat localStorage origin in this wallpaper's data dir (0 when
  * none). Used when the port sidecar was lost: the page's data is still
  * there under the old origin and should not be abandoned. */
@@ -1802,6 +1917,31 @@ static int web_newest_origin_port(const char *dir, int exclude) {
   gint64 best = 0;
   if (!dir)
     return 0;
+  ldir = g_build_filename(dir, "storage", NULL);
+  d = g_dir_open(ldir, 0, NULL);
+  if (d) {
+    while ((name = g_dir_read_name(d)) != NULL) {
+      char *op = g_build_filename(ldir, name, name, "origin", NULL);
+      gchar *odata = NULL;
+      gsize olen = 0;
+      int port = 0;
+      if (g_file_get_contents(op, &odata, &olen, NULL) &&
+          web_parse_origin_port((const guint8 *)odata, olen, &port) == 0 &&
+          port > 0 && port != exclude) {
+        struct stat st;
+        if (stat(op, &st) == 0 && (gint64)st.st_mtime > best) {
+          best = (gint64)st.st_mtime;
+          best_port = port;
+        }
+      }
+      g_free(odata);
+      g_free(op);
+    }
+    g_dir_close(d);
+  }
+  g_free(ldir);
+  if (best_port > 0)
+    return best_port;
   ldir = g_build_filename(dir, "localstorage", NULL);
   d = g_dir_open(ldir, 0, NULL);
   if (!d) {
@@ -1847,6 +1987,10 @@ static int web_migrate_origin_db(WebCtx *ctx, int from, int to) {
   dir = web_user_subdir(ctx, g_get_user_data_dir());
   if (!dir)
     return 0;
+  if (web_migrate_new_storage(dir, from, to)) {
+    g_free(dir);
+    return 1;
+  }
   src = web_origin_db(dir, from, NULL);
   dst = web_origin_db(dir, to, NULL);
   /* Existing data on the new origin wins: never clobber it. */
@@ -1911,16 +2055,15 @@ static void web_add_origin_rewrite(WebCtx *ctx, int from, int to) {
  * ~/.local/share|cache/xwallpaper/web/<sha256 of wallpaper root or URL>.
  * Same-wallpaper runs share settings (localStorage/IndexedDB survive daemon
  * restarts); different wallpapers never share. */
-static WebKitWebsiteDataManager *web_new_data_manager(WebCtx *ctx) {
+static WebKitNetworkSession *web_new_network_session(WebCtx *ctx) {
   char *data = web_user_subdir(ctx, g_get_user_data_dir());
   char *cache = web_user_subdir(ctx, g_get_user_cache_dir());
   g_mkdir_with_parents(data, 0700);
   g_mkdir_with_parents(cache, 0700);
-  WebKitWebsiteDataManager *man = webkit_website_data_manager_new(
-      "base-data-directory", data, "base-cache-directory", cache, NULL);
+  WebKitNetworkSession *session = webkit_network_session_new(data, cache);
   g_free(data);
   g_free(cache);
-  return man;
+  return session;
 }
 
 /* Wallpaper Engine emulation: WE calls
@@ -2348,40 +2491,74 @@ static void web_pin_gst_env(void) {
  * lingering in the shared default pool holding GPU/DMA-BUF) backed by the
  * per-wallpaper data manager above. Disk backing (unlike ephemeral) keeps
  * wallpaper settings across daemon restarts. */
-/* --no-accel: WebKitGTK 2.54's Skia compositor can present a frame older than
- * the last committed one around CSS opacity/transform transitions, so an
- * animating page alternates with the pre-transition frame (bugs.webkit.org
- * 326841 / 327524; fixed on WebKit main, not in 2.54.x). Turning accelerated
- * compositing off removes those compositor animations and also lets the
- * software path paint mix-blend-mode correctly. Keep hardware acceleration on
- * by default: the Skia compositor is faster, and only affected wallpapers opt
- * in. Revisit when WebKitGTK 2.56 ships the AcceleratedAnimations fix (see
- * docs/specs/web-no-accel.md). */
-static void web_apply_accel_policy(WebCtx *ctx) {
-  if (!ctx || !ctx->view)
+static void web_set_feature_enabled(WebKitSettings *st, const char *id,
+                                    gboolean enabled) {
+  WebKitFeatureList *list = webkit_settings_get_all_features();
+  if (!list)
     return;
-  WebKitSettings *st = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(ctx->view));
-  if (!st)
+  gsize n = webkit_feature_list_get_length(list);
+  for (gsize i = 0; i < n; i++) {
+    WebKitFeature *feature = webkit_feature_list_get(list, i);
+    if (g_strcmp0(webkit_feature_get_identifier(feature), id) == 0)
+      webkit_settings_set_feature_enabled(st, feature, enabled);
+  }
+  webkit_feature_list_unref(list);
+}
+
+/* Match WebKitGTK's default preferred-language behavior: take the effective
+ * POSIX message locale (LC_ALL > LC_MESSAGES > LANG), normalize it to a BCP47
+ * tag, and hand it to the isolated WebContext before the page loads. */
+static void web_set_preferred_languages(WebKitWebContext *wctx) {
+  const char *tag = getenv("LC_ALL");
+  if (!tag || !tag[0])
+    tag = getenv("LC_MESSAGES");
+  if (!tag || !tag[0])
+    tag = getenv("LANG");
+  if (!tag || !tag[0])
     return;
-  webkit_settings_set_hardware_acceleration_policy(
-      st, ctx->no_accel ? WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER
-                        : WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS);
+  if (strcmp(tag, "C") == 0 || strcmp(tag, "POSIX") == 0 ||
+      strncmp(tag, "C.", 2) == 0)
+    return;
+  char buf[64];
+  size_t n = 0;
+  for (const char *p = tag; *p && *p != '.' && *p != '@' && n + 2 < sizeof(buf);
+       p++) {
+    if (*p == '_')
+      buf[n++] = '-';
+    else
+      buf[n++] = (char)g_ascii_tolower((guchar)*p);
+  }
+  buf[n] = '\0';
+  char *dash = strchr(buf, '-');
+  if (dash && strlen(dash + 1) == 2) {
+    dash[1] = (char)g_ascii_toupper((guchar)dash[1]);
+    dash[2] = (char)g_ascii_toupper((guchar)dash[2]);
+  }
+  if (!buf[0])
+    return;
+  const char *langs[] = {buf, NULL};
+  webkit_web_context_set_preferred_languages(wctx, langs);
 }
 
 static int web_attach_context(WebCtx *ctx, XWError *err) {
-  WebKitWebsiteDataManager *man;
   web_pin_gst_env();
-  man = web_new_data_manager(ctx);
-  if (!man) {
-    XW_ERROR_SET(err, 1, "webkit_website_data_manager_new failed");
+  if (!ctx->wpe_display) {
+    XW_ERROR_SET(err, 1, "web: no WPE display");
     return -1;
   }
-  ctx->wctx = webkit_web_context_new_with_website_data_manager(man);
-  g_object_unref(man);
+  ctx->nsession = web_new_network_session(ctx);
+  if (!ctx->nsession) {
+    XW_ERROR_SET(err, 1, "webkit_network_session_new failed");
+    return -1;
+  }
+  ctx->wctx = webkit_web_context_new();
   if (!ctx->wctx) {
-    XW_ERROR_SET(err, 1, "webkit_web_context_new_with_website_data_manager failed");
+    XW_ERROR_SET(err, 1, "webkit_web_context_new failed");
+    g_object_unref(ctx->nsession);
+    ctx->nsession = NULL;
     return -1;
   }
+  web_set_preferred_languages(ctx->wctx);
   /* Wallpapers are one long-lived document, not a browsing session. The
    * default WEB_BROWSER cache retains decoded images/page resources for every
    * character visited: 90 switches grew WebProcess RSS 276->713MB with no
@@ -2389,23 +2566,49 @@ static int web_attach_context(WebCtx *ctx, XWError *err) {
    * cache (measured flat, ~310->343MB over the same 90 switches). */
   webkit_web_context_set_cache_model(ctx->wctx,
                                      WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
-  ctx->view = webkit_web_view_new_with_context(ctx->wctx);
-  if (!ctx->view) {
-    XW_ERROR_SET(err, 1, "webkit_web_view_new_with_context failed");
-    g_object_unref(ctx->wctx);
-    ctx->wctx = NULL;
-    return -1;
-  }
+  WebKitSettings *st = webkit_settings_new();
   /* Local wallpapers load over the embedded localhost server (file://
    * answers fetches with empty headers, which Unity WebGL builds abort
    * on). The two file-access switches stay for the migration pass and
    * single-file svg compat. */
-  WebKitSettings *st = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(ctx->view));
   if (st) {
     webkit_settings_set_allow_file_access_from_file_urls(st, TRUE);
     webkit_settings_set_allow_universal_access_from_file_urls(st, TRUE);
+    if (ctx->no_accel) {
+      web_set_feature_enabled(st, "AcceleratedCompositing", FALSE);
+      web_set_feature_enabled(st, "HardwareAcceleration", FALSE);
+    }
   }
-  web_apply_accel_policy(ctx);
+  WebKitUserContentManager *ucm = webkit_user_content_manager_new();
+  if (!ucm) {
+    XW_ERROR_SET(err, 1, "webkit_user_content_manager_new failed");
+    if (st)
+      g_object_unref(st);
+    g_object_unref(ctx->wctx);
+    ctx->wctx = NULL;
+    g_object_unref(ctx->nsession);
+    ctx->nsession = NULL;
+    return -1;
+  }
+  ctx->view = WEBKIT_WEB_VIEW(g_object_new(
+      WEBKIT_TYPE_WEB_VIEW,
+      "display", WPE_DISPLAY(ctx->wpe_display),
+      "web-context", ctx->wctx,
+      "network-session", ctx->nsession,
+      "user-content-manager", ucm,
+      "settings", st,
+      NULL));
+  g_object_unref(ucm);
+  if (st)
+    g_object_unref(st);
+  if (!ctx->view) {
+    XW_ERROR_SET(err, 1, "WebKitWebView creation failed");
+    g_object_unref(ctx->wctx);
+    ctx->wctx = NULL;
+    g_object_unref(ctx->nsession);
+    ctx->nsession = NULL;
+    return -1;
+  }
   g_signal_connect(ctx->view, "context-menu",
                    G_CALLBACK(web_block_context_menu), NULL);
   g_signal_connect(ctx->view, "load-changed",
@@ -2416,7 +2619,7 @@ static int web_attach_context(WebCtx *ctx, XWError *err) {
                    G_CALLBACK(web_load_failed_cb), ctx);
   g_signal_connect(ctx->view, "web-process-terminated",
                    G_CALLBACK(web_process_terminated_cb), ctx);
-  web_apply_wallpaper_policy(WEBKIT_WEB_VIEW(ctx->view), ctx);
+  web_apply_wallpaper_policy(ctx->view, ctx);
   return 0;
 }
 
@@ -2481,36 +2684,6 @@ static void web_terminate(WebCtx *ctx) {
 #endif
 }
 
-/* The WebKit view is a nested X window sitting under the pointer. It selects
- * key events for in-page input, so a KeyPress aimed at the wallpaper is
- * consumed there and never reaches the daemon's own wallpaper window - the one
- * whose KeyPressMask drives wallpaper.keys. Wallpapers have no use for page
- * keyboard input, so drop the key masks on the nested windows and let X
- * propagate the KeyPress up to the wallpaper window, exactly like video. */
-static void web_drop_key_mask(GtkWidget *w) {
-  GdkWindow *g = w ? gtk_widget_get_window(w) : NULL;
-  if (g)
-    gdk_window_set_events(g, gdk_window_get_events(g) &
-                              ~(GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK));
-}
-
-static gboolean web_view_map_cb(GtkWidget *w, GdkEvent *ev, gpointer ud) {
-  (void)ev;
-  (void)ud;
-  web_drop_key_mask(w);
-  return FALSE;
-}
-
-/* GDK and the daemon use separate X11 connections. Flush all queued GTK/GDK
- * requests and wait for the server before the caller destroys the raw parent
- * window; otherwise a buffered property request for the reparented child can
- * arrive after the parent's destruction and fail with BadWindow. */
-static void web_sync_gdk_display(void) {
-  GdkDisplay *dpy = gdk_display_get_default();
-  if (dpy)
-    gdk_display_sync(dpy);
-}
-
 /* Tear down the live view/context so the old wallpaper's Web/Network
  * processes die with it. The registry entry stays: it tracks the WebCtx,
  * not the view. Props/overrides/volume state are owned by the caller. */
@@ -2518,16 +2691,12 @@ static void web_detach_context(WebCtx *ctx) {
   if (!ctx)
     return;
   web_terminate(ctx);
-  if (ctx->window)
-    gtk_widget_destroy(ctx->window);
-  ctx->window = NULL;
-  ctx->view = NULL;
+  g_clear_object(&ctx->view);
   for (int i = 0; i < 5; i++)
     g_main_context_iteration(NULL, FALSE);
-  web_sync_gdk_display();
-  if (ctx->wctx)
-    g_object_unref(ctx->wctx);
-  ctx->wctx = NULL;
+  g_clear_object(&ctx->wctx);
+  g_clear_object(&ctx->nsession);
+  g_clear_object(&ctx->wpe_display);
   if (ctx->http) {
     xw_web_http_stop(ctx->http);
     ctx->http = NULL;
@@ -2542,53 +2711,38 @@ static void web_detach_context(WebCtx *ctx) {
   ctx->crash_first_ms = 0;
 }
 
-#if defined(XW_HAVE_WAYLAND) && defined(XW_HAVE_GTK_LAYER_SHELL)
-static void web_show_wl(WebCtx *ctx);
-#endif
+static int web_create_display(WebCtx *ctx, XWError *err) {
+  if (!ctx->win) {
+    XW_ERROR_SET(err, 1, "web: x11 host window lost");
+    return -1;
+  }
+  /* Keep EGL available to WebKit even for --no-accel: WPE WebKit selects its
+   * renderer once per process from the first display. Software rendering is
+   * requested per view through WebKit feature settings instead. */
+  ctx->wpe_display = xw_wpe_display_new(ctx->win, (int)ctx->win->width,
+                                        (int)ctx->win->height, 0);
+  if (!ctx->wpe_display) {
+    XW_ERROR_SET(err, 1, "WPE display init failed");
+    return -1;
+  }
+  return 0;
+}
 
 static void web_show_x11(WebCtx *ctx) {
-  ctx->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_default_size(GTK_WINDOW(ctx->window), ctx->win->width,
-                              ctx->win->height);
-  gtk_window_set_decorated(GTK_WINDOW(ctx->window), FALSE);
-  gtk_container_add(GTK_CONTAINER(ctx->window), ctx->view);
-
-  gtk_widget_realize(ctx->window);
-  for (int i = 0; i < 50; i++) {
-    g_main_context_iteration(NULL, FALSE);
-    if (gtk_widget_get_window(ctx->window))
-      break;
-    g_usleep(10000);
-  }
-
-  GdkWindow *gw = gtk_widget_get_window(ctx->window);
-  if (gw) {
-    Display *dpy = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
-    Window child = GDK_WINDOW_XID(gw);
-    XReparentWindow(dpy, child, ctx->win->win, 0, 0);
-    XMoveResizeWindow(dpy, child, 0, 0, ctx->win->width, ctx->win->height);
-    XSync(dpy, False);
-  }
-  gtk_widget_show_all(ctx->window);
-  web_drop_key_mask(ctx->window);
-  web_drop_key_mask(ctx->view);
-  g_signal_connect(ctx->view, "map-event", G_CALLBACK(web_view_map_cb), ctx);
-  if (ctx->auto_hide)
-    gtk_widget_hide(ctx->window);
+  if (!ctx->wpe_display)
+    return;
+  xw_wpe_display_resize(ctx->wpe_display, (int)ctx->win->width,
+                        (int)ctx->win->height);
+  xw_wpe_display_set_visible(ctx->wpe_display, !ctx->auto_hide);
 }
 
 static int web_init(XWBackend *b, XWWindow *win, const XWBackendOpt *opt, XWError *err) {
-  if (web_gtk_ensure(err) != 0)
-    return -1;
-
   WebCtx *ctx = calloc(1, sizeof(*ctx));
   if (!ctx) {
     XW_ERROR_SET(err, 1, "out of memory");
     return -1;
   }
   ctx->win = win;
-  ctx->wlwin = NULL;
-  ctx->is_wayland = 0;
   /* the master level starts at the set-time volume so a relative step has a
    * sensible origin, but nothing is pushed to the page until the user
    * actually changes it (ctl_started) */
@@ -2610,7 +2764,13 @@ static int web_init(XWBackend *b, XWWindow *win, const XWBackendOpt *opt, XWErro
     free(ctx);
     return -1;
   }
+  if (web_create_display(ctx, err) != 0) {
+    free(ctx->path);
+    free(ctx);
+    return -1;
+  }
   if (web_attach_view(ctx, err) != 0) {
+    g_clear_object(&ctx->wpe_display);
     free(ctx->path);
     free(ctx);
     return -1;
@@ -2623,11 +2783,6 @@ static int web_init(XWBackend *b, XWWindow *win, const XWBackendOpt *opt, XWErro
       web_disk_load(ctx, key);
   }
 
-  /* A plain GtkWindow + WebKitWebView renders reliably. We then reparent the
-   * window onto the wallpaper X window at the X protocol level (NOT via
-   * gdk_window_reparent, which breaks GDK's frame clock and freezes webkit
-   * animation/rAF). XReparentWindow keeps GDK's structure intact so the
-   * frame clock keeps ticking. */
   web_show_x11(ctx);
 
   b->priv = ctx;
@@ -2725,7 +2880,7 @@ static void web_stop(XWBackend *b) {
  * user's ctl_paused so a cycle never clears a manual pause. */
 static void web_set_paused(XWBackend *b, int mode) {
   WebCtx *ctx = (WebCtx *)b->priv;
-  if (!ctx || !ctx->view || !ctx->window)
+  if (!ctx || !ctx->view || !ctx->wpe_display)
     return;
   int paused = mode != XW_PAUSE_NONE;
   int hide = mode == XW_PAUSE_SCREEN;
@@ -2738,12 +2893,12 @@ static void web_set_paused(XWBackend *b, int mode) {
              "window.__xwCtlFreeze&&window.__xwCtlFreeze(true);"
              "window.__xwCtlMedia&&window.__xwCtlMedia('pause');");
     if (hide)
-      gtk_widget_hide(ctx->window);
+      xw_wpe_display_set_visible(ctx->wpe_display, 0);
     else if (was_hidden)
-      gtk_widget_show(ctx->window);
+      xw_wpe_display_set_visible(ctx->wpe_display, 1);
   } else {
     if (was_hidden)
-      gtk_widget_show(ctx->window);
+      xw_wpe_display_set_visible(ctx->wpe_display, 1);
     web_sync_view_mute(ctx);
     web_eval(ctx, "window.__xwCtlFreeze&&window.__xwCtlFreeze(false);");
     if (!ctx->ctl_paused)
@@ -2801,26 +2956,13 @@ static int web_reload(XWBackend *b, const XWBackendOpt *opt, XWError *err) {
   web_detach_context(ctx);
   ctx->media_want = 0;
   memset(ctx->media_seen, 0, sizeof(ctx->media_seen));
-  if (web_attach_context(ctx, err) != 0)
+  if (web_create_display(ctx, err) != 0)
     return -1;
-  if (ctx->is_wayland) {
-#if defined(XW_HAVE_WAYLAND) && defined(XW_HAVE_GTK_LAYER_SHELL)
-    if (!ctx->wlwin) {
-      XW_ERROR_SET(err, 1, "web: wayland host window lost");
-      return -1;
-    }
-    web_show_wl(ctx);
-#else
-    XW_ERROR_SET(err, 1, "web: wayland not supported in this build");
+  if (web_attach_context(ctx, err) != 0) {
+    g_clear_object(&ctx->wpe_display);
     return -1;
-#endif
-  } else {
-    if (!ctx->win) {
-      XW_ERROR_SET(err, 1, "web: x11 host window lost");
-      return -1;
-    }
-    web_show_x11(ctx);
   }
+  web_show_x11(ctx);
   return web_start(b);
 }
 
@@ -2832,10 +2974,7 @@ static void web_destroy(XWBackend *b) {
   ctx->dead = 1;
   web_reg_remove(ctx);
   web_terminate(ctx);
-  if (ctx->window)
-    gtk_widget_destroy(ctx->window);
-  ctx->window = NULL;
-  ctx->view = NULL;
+  g_clear_object(&ctx->view);
   {
     char key[2048];
     web_cache_key(ctx->root_dir, ctx->path, key, sizeof(key));
@@ -2844,25 +2983,19 @@ static void web_destroy(XWBackend *b) {
   }
   web_free_props(ctx);
   web_dir_state_free(ctx);
-  /* Let the destroy finalize promptly so the reparented X child and the
-   * WebView release their GPU/DMA-BUF handles without waiting for the
-   * next daemon poll tick. */
+  /* Let the destroy finalize promptly so the view releases its GPU/DMA-BUF
+   * handles without waiting for the next daemon poll tick. */
   for (int i = 0; i < 5; i++)
     g_main_context_iteration(NULL, FALSE);
-  web_sync_gdk_display();
-  if (ctx->wctx)
-    g_object_unref(ctx->wctx);
+  g_clear_object(&ctx->wctx);
+  g_clear_object(&ctx->nsession);
+  g_clear_object(&ctx->wpe_display);
   if (ctx->http)
     xw_web_http_stop(ctx->http);
   web_mig_reset(ctx);
   free(ctx->path);
   free(ctx);
 }
-
-#if defined(XW_HAVE_WAYLAND) && defined(XW_HAVE_GTK_LAYER_SHELL)
-static int web_init_wl(XWBackend *b, XWWlWindow *win,
-                       const XWBackendOpt *opt, XWError *err);
-#endif
 
 static int web_on_event(XWBackend *b, XEvent *ev) {
   WebCtx *ctx = (WebCtx *)(b ? b->priv : NULL);
@@ -2871,25 +3004,21 @@ static int web_on_event(XWBackend *b, XEvent *ev) {
   if (ev->type == ConfigureNotify) {
     ctx->win->width = (unsigned int)ev->xconfigure.width;
     ctx->win->height = (unsigned int)ev->xconfigure.height;
-    if (ctx->window) {
-      GdkWindow *gw = gtk_widget_get_window(ctx->window);
-      if (gw) {
-        Window child = GDK_WINDOW_XID(gw);
-        XMoveResizeWindow(ctx->win->dpy, child, 0, 0,
-                          (unsigned int)ev->xconfigure.width,
-                          (unsigned int)ev->xconfigure.height);
-        XFlush(ctx->win->dpy);
-      }
-    }
+    if (ctx->wpe_display)
+      xw_wpe_display_resize(ctx->wpe_display, (int)ctx->win->width,
+                            (int)ctx->win->height);
     return 1;
   }
+  if (ctx->wpe_display &&
+      xw_wpe_display_handle_xevent(ctx->wpe_display, ev))
+    return 1;
   return 0;
 }
 
 XWBackend *xw_web_backend_new(void) {
   static XWBackend backend = {
     .name = "web",
-    .uses_gtk = 1,
+    .uses_glib = 1,
     .init = web_init,
     .start = web_start,
     .stop = web_stop,
@@ -2902,126 +3031,44 @@ XWBackend *xw_web_backend_new(void) {
     .set_prop = web_set_prop,
     .clear_props = web_clear_props,
     .reload = web_reload,
-#if defined(XW_HAVE_WAYLAND) && defined(XW_HAVE_GTK_LAYER_SHELL)
-    /* start/stop/destroy/reload are pure WebKit/GTK ops on the isolated
-     * WebCtx, so only init differs per platform. */
-    .init_wl = web_init_wl,
-    .start_wl = web_start,
-    .destroy_wl = web_destroy,
-    .reload_wl = web_reload,
-#else
     .init_wl = NULL,
     .start_wl = NULL,
     .destroy_wl = NULL,
     .reload_wl = NULL,
-#endif
   };
   return &backend;
 }
 
-#if defined(XW_HAVE_WAYLAND) && defined(XW_HAVE_GTK_LAYER_SHELL)
-#include <gtk-layer-shell/gtk-layer-shell.h>
 
-#include "wl.h"
-
-/* Wayland: the GtkWindow itself becomes the background layer surface via
- * gtk-layer-shell (no XReparent — foreign-window embedding does not exist
- * on Wayland). The output is picked by matching monitor geometry against
- * the resolved rect; -g rects that match nothing stay on the default
- * monitor. WebKit rendering/frame clock work natively on the Wayland
- * GDK backend. */
-static void web_show_wl(WebCtx *ctx) {
-  struct XWWlWindow *win = ctx->wlwin;
-  ctx->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_default_size(GTK_WINDOW(ctx->window),
-                              (int)win->width, (int)win->height);
-  gtk_window_set_decorated(GTK_WINDOW(ctx->window), FALSE);
-  gtk_window_set_skip_taskbar_hint(GTK_WINDOW(ctx->window), TRUE);
-  gtk_window_set_skip_pager_hint(GTK_WINDOW(ctx->window), TRUE);
-  gtk_container_add(GTK_CONTAINER(ctx->window), ctx->view);
-
-  gtk_layer_init_for_window(GTK_WINDOW(ctx->window));
-  gtk_layer_set_namespace(GTK_WINDOW(ctx->window), "xwallpaper");
-  gtk_layer_set_layer(GTK_WINDOW(ctx->window),
-                      GTK_LAYER_SHELL_LAYER_BACKGROUND);
-  gtk_layer_set_anchor(GTK_WINDOW(ctx->window),
-                       GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
-  gtk_layer_set_anchor(GTK_WINDOW(ctx->window),
-                       GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
-  gtk_layer_set_anchor(GTK_WINDOW(ctx->window),
-                       GTK_LAYER_SHELL_EDGE_TOP, TRUE);
-  gtk_layer_set_anchor(GTK_WINDOW(ctx->window),
-                       GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
-  gtk_layer_set_exclusive_zone(GTK_WINDOW(ctx->window), -1);
-  gtk_layer_set_keyboard_mode(GTK_WINDOW(ctx->window),
-                                GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
-
-  GdkDisplay *gdpy = gdk_display_get_default();
-  if (gdpy) {
-    int n = gdk_display_get_n_monitors(gdpy);
-    for (int i = 0; i < n; i++) {
-      GdkMonitor *mon = gdk_display_get_monitor(gdpy, i);
-      GdkRectangle g;
-      gdk_monitor_get_geometry(mon, &g);
-      if (g.x == win->x && g.y == win->y &&
-          g.width == (int)win->width && g.height == (int)win->height) {
-        gtk_layer_set_monitor(GTK_WINDOW(ctx->window), mon);
-        break;
-      }
-    }
+static WebCtx *web_ctx_for_tests(const void *b) {
+  if (b) {
+    const XWBackend *backend = b;
+    return backend->priv;
   }
-
-  gtk_widget_show_all(ctx->window);
-  if (ctx->auto_hide)
-    gtk_widget_hide(ctx->window);
+  return g_nviews > 0 ? g_views[0] : NULL;
 }
 
-static int web_init_wl(XWBackend *b, XWWlWindow *win,
-                       const XWBackendOpt *opt, XWError *err) {
-  if (web_gtk_ensure(err) != 0)
-    return -1;
-
-  WebCtx *ctx = calloc(1, sizeof(*ctx));
-  if (!ctx) {
-    XW_ERROR_SET(err, 1, "out of memory");
-    return -1;
-  }
-  ctx->win = NULL;
-  ctx->wlwin = win;
-  ctx->is_wayland = 1;
-  ctx->ctl_volume = opt->volume > 0.0 ? opt->volume : 100.0;
-  ctx->ctl_muted = opt->mute ? 1 : 0;
-  ctx->ctl_started = (opt->mute || (opt->volume > 0.0 && opt->volume != 100.0))
-                         ? 1
-                         : 0;
-  ctx->fps = opt->fps;
-  ctx->no_accel = opt->no_accel;
-  ctx->path = strdup(opt->path);
-  if (!ctx->path) {
-    XW_ERROR_SET(err, 1, "out of memory");
-    free(ctx);
-    return -1;
-  }
-  if (web_store_input(ctx, ctx->path, err) == 0) {
-    free(ctx->path);
-    free(ctx);
-    return -1;
-  }
-  if (web_attach_view(ctx, err) != 0) {
-    free(ctx->path);
-    free(ctx);
-    return -1;
-  }
-  {
-    char key[2048];
-    web_cache_key(ctx->root_dir, ctx->path, key, sizeof(key));
-    web_cache_restore(ctx, key);
-    if (ctx->n_over == 0)
-      web_disk_load(ctx, key);
-  }
-
-  web_show_wl(ctx);
-  b->priv = ctx;
-  return 0;
+void *xw_web_view_for_tests(const void *backend) {
+  WebCtx *ctx = web_ctx_for_tests(backend);
+  return ctx ? ctx->view : NULL;
 }
-#endif /* XW_HAVE_WAYLAND && XW_HAVE_GTK_LAYER_SHELL */
+
+int xw_web_view_visible_for_tests(const void *backend) {
+  WebCtx *ctx = web_ctx_for_tests(backend);
+  return ctx ? xw_wpe_display_visible(ctx->wpe_display) : 0;
+}
+
+int xw_web_dma_frames_for_tests(const void *backend) {
+  WebCtx *ctx = web_ctx_for_tests(backend);
+  return ctx ? xw_wpe_display_dma_frames(ctx->wpe_display) : 0;
+}
+
+int xw_web_shm_frames_for_tests(const void *backend) {
+  WebCtx *ctx = web_ctx_for_tests(backend);
+  return ctx ? xw_wpe_display_shm_frames(ctx->wpe_display) : 0;
+}
+
+int xw_web_patch_origin_for_tests(const char *src, const char *dst, int from,
+                                 int to) {
+  return web_write_origin_patched(src, dst, from, to);
+}

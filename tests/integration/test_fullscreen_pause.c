@@ -5,8 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <glib.h>
-#include <gtk/gtk.h>
-#include <webkit2/webkit2.h>
+#include <wpe/webkit.h>
 #include <jsc/jsc.h>
 
 #include <X11/Xlib.h>
@@ -16,40 +15,10 @@
 #include "../../src/app.h"
 #include "../../src/cli.h"
 #include "../../src/x11.h"
+#include "../../src/web.h"
 
-static GtkWidget *find_web_toplevel(void) {
-  GList *tops = gtk_window_list_toplevels();
-  GtkWidget *found = NULL;
-  for (GList *l = tops; l; l = l->next) {
-    GList *ch = gtk_container_get_children(GTK_CONTAINER(l->data));
-    for (GList *c = ch; c; c = c->next) {
-      if (WEBKIT_IS_WEB_VIEW(c->data)) {
-        found = GTK_WIDGET(l->data);
-        break;
-      }
-    }
-    g_list_free(ch);
-    if (found)
-      break;
-  }
-  g_list_free(tops);
-  return found;
-}
-
-static GtkWidget *find_web_view(void) {
-  GtkWidget *top = find_web_toplevel();
-  if (!top)
-    return NULL;
-  GList *ch = gtk_container_get_children(GTK_CONTAINER(top));
-  GtkWidget *found = NULL;
-  for (GList *c = ch; c; c = c->next) {
-    if (WEBKIT_IS_WEB_VIEW(c->data)) {
-      found = GTK_WIDGET(c->data);
-      break;
-    }
-  }
-  g_list_free(ch);
-  return found;
+static WebKitWebView *find_web_view(void) {
+  return (WebKitWebView *)xw_web_view_for_tests(NULL);
 }
 
 static void pump_gtk(Display *dpy, int secs) {
@@ -90,7 +59,7 @@ static void js_done_cb(GObject *o, GAsyncResult *r, gpointer ud) {
   out->done = 1;
 }
 
-static int js_int(GtkWidget *view, const char *script) {
+static int js_int(WebKitWebView *view, const char *script) {
   JsOut out;
   memset(&out, 0, sizeof(out));
   webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(view), script, -1,
@@ -162,7 +131,7 @@ static void drain_x_events(XWApp *app, Display *dpy) {
 }
 
 static int web_muted(void) {
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   return view && webkit_web_view_get_is_muted(WEBKIT_WEB_VIEW(view));
 }
 
@@ -197,10 +166,9 @@ static void test_fullscreen_pauses_web(void) {
 
   TEST_CHECK_EQ_INT(xw_app_set(app, &cfg, &err), 0);
   pump_gtk(dpy, 4);
-  GtkWidget *top = find_web_toplevel();
-  TEST_CHECK(top != NULL && gtk_widget_get_visible(top));
+  TEST_CHECK(xw_web_view_visible_for_tests(NULL));
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     static const char page[] =
@@ -219,8 +187,7 @@ static void test_fullscreen_pauses_web(void) {
   Window client = set_fullscreen_client(dpy, 0, 0, 1920, 1080);
   poll_after_interval(app);
   pump_gtk(dpy, 1);
-  top = find_web_toplevel();
-  TEST_CHECK(top != NULL && gtk_widget_get_visible(top));
+  TEST_CHECK(xw_web_view_visible_for_tests(NULL));
   view = find_web_view();
   TEST_CHECK(view != NULL && webkit_web_view_get_is_muted(WEBKIT_WEB_VIEW(view)));
   if (view) {
@@ -239,8 +206,7 @@ static void test_fullscreen_pauses_web(void) {
   clear_fullscreen_client(dpy, client);
   poll_after_interval(app);
   pump_gtk(dpy, 1);
-  top = find_web_toplevel();
-  TEST_CHECK(top != NULL && gtk_widget_get_visible(top));
+  TEST_CHECK(xw_web_view_visible_for_tests(NULL));
   view = find_web_view();
   TEST_CHECK(view != NULL && !webkit_web_view_get_is_muted(WEBKIT_WEB_VIEW(view)));
   if (view) {
@@ -261,16 +227,14 @@ static void test_fullscreen_pauses_web(void) {
   TEST_CHECK_EQ_INT(xw_app_clear_all(app), 0);
   TEST_CHECK_EQ_INT(xw_app_set(app, &cfg, &err), 0);
   pump_gtk(dpy, 4);
-  top = find_web_toplevel();
-  TEST_CHECK(top != NULL && gtk_widget_get_visible(top));
+  TEST_CHECK(xw_web_view_visible_for_tests(NULL));
   view = find_web_view();
   TEST_CHECK(view != NULL && webkit_web_view_get_is_muted(WEBKIT_WEB_VIEW(view)));
 
   clear_fullscreen_client(dpy, client);
   poll_after_interval(app);
   pump_gtk(dpy, 1);
-  top = find_web_toplevel();
-  TEST_CHECK(top != NULL && gtk_widget_get_visible(top));
+  TEST_CHECK(xw_web_view_visible_for_tests(NULL));
   view = find_web_view();
   TEST_CHECK(view != NULL && !webkit_web_view_get_is_muted(WEBKIT_WEB_VIEW(view)));
 

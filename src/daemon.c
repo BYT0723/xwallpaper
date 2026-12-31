@@ -336,13 +336,12 @@ int xw_daemon_main(void) {
     if (!cur || xw_app_stopped(cur))
       break;
 
-    /* Poll our X connection + the socket + the GTK/GDK main-context fds.
-     * GDK has its own X connection; polling it lets webkit frame events
-     * wake us.
+    /* Poll our X connection + the socket + the GLib main-context fds.
+     * GLib carries WebKit/WPE events and frame-sync callbacks.
      *
      * 自适应 poll 超时: 默认无限阻塞 (gtimeout=-1), 事件到达才醒 — 旧的固定
      * 16ms 下限会让常驻 daemon 空转时每秒无谓醒来 ~60 次 (实测 ~0.2% CPU)。
-     * webkit 动画与 GDK frame clock 是 glib 定时器/可轮询 fd, 由 gtimeout/
+     * webkit/WPE 动画与 frame clock 是 glib 定时器/可轮询 fd, 由 gtimeout/
      * gfds 反映, 不会被饿死。 */
     clock_gettime(CLOCK_MONOTONIC, &now);
     int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;

@@ -24,6 +24,7 @@ xwallpaperd
 /tests/integration/test_fullscreen_pause
 /tests/integration/test_web_audio
 /tests/integration/test_web_media
+/tests/integration/test_web_wpe_platform
 /tests/integration/test_app_geom
 /tests/integration/test_app_all
 /tests/integration/test_fill

@@ -1,6 +1,6 @@
 # xwallpaper
 
-> Lightweight X11 wallpaper daemon for image / video / web wallpapers — libmpv, webkit2gtk and imlib2 backends with a long-running resident daemon and a thin CLI.
+> Lightweight X11 wallpaper daemon for image / video / web wallpapers — libmpv, WPE WebKit and imlib2 backends with a long-running resident daemon and a thin CLI.
 
 `xwallpaper` sets **image, video and live web wallpapers** on bare X11 (i3, dwm, openbox, bspwm, …). It replaces the classic `xwinwrap + external player` workflow with embedded backends — no forked children, one desktop-type wrapper window per wallpaper, managed by a resident daemon you control with a thin CLI. Two binaries: `xwallpaperd` (the daemon, links the heavy backends) and `xwallpaper` (the CLI, links only libc so every invocation starts in <1ms).
 
@@ -20,7 +20,7 @@ xwallpaper exit                        # shut the daemon down
 
 The previous setup — `xwinwrap` spawning a separate player per wallpaper — had two problems this project solves:
 
-- **No fork+exec.** `mpv`, `webkit2gtk`, and `imlib2` are linked directly. One process owns every wallpaper window, so replacing a wallpaper swaps it in place with no cross-process kill/race.
+- **No fork+exec.** `mpv`, WPE WebKit, and `imlib2` are linked directly. One process owns every wallpaper window, so replacing a wallpaper swaps it in place with no cross-process kill/race.
 - **Resident daemon.** A long-running `xwallpaperd` daemon owns all windows; the thin CLI client talks to it over a UNIX socket. `clear` keeps the daemon alive so the next `set` is instant. The CLI never spawns the daemon — start `xwallpaperd` yourself (from your session startup, a systemd user service, or a script).
 
 Desktop icons and conky stay clickable: pointer events on the wallpaper window are forwarded to the root window.
@@ -31,8 +31,8 @@ Desktop icons and conky stay clickable: pointer events on the wallpaper window a
 |---|---|
 | **Image** | imlib2 load/scale/tile — `fill`, `contain`, `stretch`, `tile` |
 | **Video** | libmpv embedded (hardware decode, loop, mute/volume, static rotation, forced frame rate) |
-| **Web** | webkit2gtk live page — one shared engine across screens |
-| **Web workaround** | `--no-accel` disables accelerated compositing for a wallpaper that hits the WebKitGTK 2.54 stale-frame flicker |
+| **Web** | WPE WebKit live page — direct EGL/DMA-BUF presentation on X11 (Wayland web deferred) |
+| **Web workaround** | `--no-accel` uses software SHM presentation instead of EGL/DMA-BUF |
 | **Web media** | MPRIS media integration for WE web wallpapers — title, artist, artwork, playback state and timeline (MPD via `mpdris2-rs`) |
 | **Targets** | primary output, `-m <output>` by xrandr name, `--all`, or an explicit `-g WxH+X+Y --name` rectangle |
 | **Video extras** | `--rotate <0\|90\|180\|270>`, `--keybinds <keys>`, `--fps <n>`, `--mute --volume` |
@@ -69,7 +69,7 @@ Dependencies per distro (X11, `libx11`/`libxrandr`/`libxrender` and a C toolchai
 **Arch**
 
 ```sh
-sudo pacman -S --needed base-devel imlib2 mpv gtk3 webkit2gtk-4.1 json-c
+sudo pacman -S --needed base-devel imlib2 mpv wpewebkit gdk-pixbuf2 json-c
 ```
 
 > `libmpv` is provided by the `mpv` package on Arch (there is no separate package).
@@ -78,8 +78,8 @@ sudo pacman -S --needed base-devel imlib2 mpv gtk3 webkit2gtk-4.1 json-c
 
 ```sh
 sudo apt install build-essential pkg-config \
-  libimlib2-dev libmpv-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
-  libjson-c-dev
+  libimlib2-dev libmpv-dev libwpewebkit-2.0-dev \
+  libegl-dev libgles-dev libgdk-pixbuf-2.0-dev libjson-c-dev
 ```
 
 > `libmpv-dev` is a standalone package and does not pull in the `mpv` player binary.
@@ -145,13 +145,10 @@ Video options:
 
 Web options:
 
-- `--no-accel` — disable accelerated compositing for this wallpaper. Use it
-  when the page flickers (WebKitGTK 2.54 can re-present the frame from before a
-  CSS opacity/transform transition: bugs.webkit.org 326841 / 327524). It stays
-  on the Skia compositor by default; `--no-accel` switches that view to the
-  software path, which removes the stale compositor frames and keeps
-  `mix-blend-mode` colors correct, at some CPU cost. The flag is stored with
-  the wallpaper and survives a daemon restart.
+- `--no-accel` — use the software SHM presentation path instead of
+  EGL/DMA-BUF. Use it for a wallpaper that flickers or when EGL presentation
+  is unsuitable; it costs more CPU. The flag is stored with the wallpaper and
+  survives a daemon restart.
 
 See `xwallpaper --help` for the full list.
 
@@ -215,7 +212,7 @@ fades after ~1.5s; unsupported actions show nothing.
 
 - **Two binaries, thin CLI.** `xwallpaperd` owns all wallpaper windows and links the heavy backends; `xwallpaper` (the CLI) links only libc and talks to the daemon over a UNIX socket at `$XDG_RUNTIME_DIR/xwallpaper.sock`. The daemon must be started separately; the CLI never spawns it, so every CLI invocation is instant.
 - **Desktop wrapper window.** Each wallpaper is an `override_redirect` window attached under the `_NET_WM_WINDOW_TYPE_DESKTOP` layer, lowered, made sticky and below — it behaves as a proper desktop backdrop.
-- **Single event loop.** `app` runs one `poll()` over the X connection fd and the GTK main-context fds; mpv self-renders via `--wid` on its own thread.
+- **Single event loop.** `app` runs one `poll()` over the X connection fd and the GLib main-context fds; mpv self-renders via `--wid` on its own thread, and WPE WebKit presents frames into the wallpaper X window.
 - **Backend interface.** `image`/`video`/`web` implement a common `XWBackend` (`init/start/stop/destroy`, plus optional `set_paused`/`reload`/`list_props`/`set_prop`/`control`); the app swaps backends per window in place.
 
 ```

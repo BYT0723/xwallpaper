@@ -8,7 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <gtk/gtk.h>
+#include <glib.h>
 
 #include "../harness.h"
 #include "../../src/app.h"

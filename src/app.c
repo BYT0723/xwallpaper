@@ -22,7 +22,7 @@ struct XWApp {
   XWBackend **backends;
   int nwins;
   int stop_requested;
-  int uses_gtk;
+  int uses_glib;
   int use_wayland;
 #ifdef XW_HAVE_WAYLAND
   xw_wl_ctx *wl;
@@ -278,8 +278,8 @@ static int attach_backend_wl(XWApp *app, const XWConfig *cfg, XWWlWindow *win,
     xw_wl_destroy_window(win);
     return -1;
   }
-  if (b->uses_gtk)
-    app->uses_gtk = 1;
+  if (b->uses_glib)
+    app->uses_glib = 1;
   win->type = opt->type;
   snprintf(win->path, sizeof(win->path), "%s", opt->path ? opt->path : "");
   win->rotation = cfg->rotate;
@@ -358,8 +358,8 @@ static int create_window(XWApp *app, const XWConfig *cfg,
     xw_x11_destroy_window(win);
     return -1;
   }
-  if (b->uses_gtk)
-    app->uses_gtk = 1;
+  if (b->uses_glib)
+    app->uses_glib = 1;
   win->type = opt.type;
   snprintf(win->path, sizeof(win->path), "%s", opt.path ? opt.path : "");
   win->rotation = cfg->rotate;
@@ -569,8 +569,8 @@ static int app_set_wl(XWApp *app, const XWConfig *cfg, XWError *err) {
       free(b);
       return -1;
     }
-    if (b->uses_gtk)
-      app->uses_gtk = 1;
+    if (b->uses_glib)
+      app->uses_glib = 1;
     app->backends[idx] = b;
     app->wlwins[idx]->type = opt.type;
     snprintf(app->wlwins[idx]->path, sizeof(app->wlwins[idx]->path), "%s",
@@ -707,8 +707,8 @@ int xw_app_set(XWApp *app, const XWConfig *cfg, XWError *err) {
       free(b);
       return -1;
     }
-    if (b->uses_gtk)
-      app->uses_gtk = 1;
+    if (b->uses_glib)
+      app->uses_glib = 1;
     app->backends[idx] = b;
     app->wins[idx]->type = opt.type;
     snprintf(app->wins[idx]->path, sizeof(app->wins[idx]->path), "%s",
@@ -1583,7 +1583,7 @@ void xw_app_dpms_poll(XWApp *app) {
     apply_pause_to_window(app, i, force);
 }
 
-static void pump_gtk(void) {
+static void pump_glib(void) {
   /* non-blocking: drain sources that are ready now */
   g_main_context_iteration(NULL, FALSE);
 }
@@ -1606,8 +1606,8 @@ int xw_app_run(XWApp *app) {
   if (app->use_wayland) {
     int wfd = xw_wl_get_fd(app->wl);
     while (!app->stop_requested) {
-      if (app->uses_gtk)
-        pump_gtk();
+      if (app->uses_glib)
+        pump_glib();
       xw_app_tick();
 
       struct pollfd pfd = {wfd, POLLIN, 0};
@@ -1627,8 +1627,8 @@ int xw_app_run(XWApp *app) {
   int xfd = ConnectionNumber(app->dpy);
 
   while (!app->stop_requested) {
-    if (app->uses_gtk)
-      pump_gtk();
+    if (app->uses_glib)
+      pump_glib();
     xw_app_dpms_poll(app);
     xw_app_tick();
 

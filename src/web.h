@@ -27,6 +27,12 @@ int xw_web_media_eval_count(void);
 
 /* Test hook: drop the per-wallpaper property override cache. */
 void xw_web_cache_clear_for_tests(void);
+void *xw_web_view_for_tests(const void *backend);
+int xw_web_view_visible_for_tests(const void *backend);
+int xw_web_dma_frames_for_tests(const void *backend);
+int xw_web_shm_frames_for_tests(const void *backend);
+int xw_web_patch_origin_for_tests(const char *src, const char *dst, int from,
+                                 int to);
 
 #endif /* XW_WEB_H */
 

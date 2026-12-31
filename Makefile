@@ -27,7 +27,7 @@ PREFIX  ?= /usr/local
 BINDIR  ?= $(PREFIX)/bin
 DESTDIR ?=
 
-PKGS := x11 xrandr xrender xext imlib2 mpv gtk+-3.0 webkit2gtk-4.1
+PKGS := x11 xrandr xrender xext imlib2 mpv gdk-pixbuf-2.0
 CFLAGS  += $(shell pkg-config --cflags $(PKGS))
 LDLIBS  := $(shell pkg-config --libs $(PKGS))
 
@@ -39,12 +39,19 @@ CLI_OBJ := $(CLI_SRC:.c=.o)
 # daemon: owns all wallpaper windows, links the full backend stack.
 DAEMON_SRC := src/dmain.c src/daemon.c src/state.c src/cli.c src/proto.c \
               src/x11.c src/app.c src/image.c src/image_cache.c \
-              src/video.c src/web.c \
+              src/video.c src/web.c src/web_wpe_platform.c \
               src/web_dir.c src/web_http.c src/web_props.c src/web_dir_scan.c \
               src/props_store.c src/wl.c src/we_audio.c src/we_pulse.c \
               src/we_pulse_policy.c \
               src/we_media.c src/we_color.c src/keybinds.c src/osd.c
 DAEMON_OBJ := $(DAEMON_SRC:.c=.o)
+
+# ---- WPE WebKit platform (daemon-only) ----
+# Web wallpapers render through WPE WebKit + our own X11 WPEPlatform display.
+# The thin CLI never sees these flags or libs (check-client-libs guards that).
+WPE_PKGS := wpe-webkit-2.0 wpe-platform-2.0 egl glesv2
+WPE_CFLAGS := $(shell pkg-config --cflags $(WPE_PKGS))
+WPE_LIBS := $(shell pkg-config --libs $(WPE_PKGS))
 
 # ---- Web user properties (json-c): daemon-only ----
 # json-c persists web wallpaper user properties (sidecar files) and parses
@@ -100,7 +107,6 @@ WL_PKGS := wayland-client wayland-egl egl
 WL_PROTO_OBJ := $(WL_GEN_C:.c=.o) $(XDG_GEN_C:.c=.o) $(XDGOUT_GEN_C:.c=.o)
 HAVE_WAYLAND := $(shell pkg-config --exists $(WL_PKGS) && echo 1 || echo 0)
 HAVE_WL_PROTO := $(shell test -f $(WL_GEN_C) -a -f $(XDG_GEN_C) -a -f $(XDGOUT_GEN_C) && echo 1 || echo 0)
-HAVE_GTK_LAYER := $(shell pkg-config --exists gtk-layer-shell-0 && echo 1 || echo 0)
 
 ifeq ($(HAVE_WAYLAND)$(HAVE_WL_PROTO),11)
 XW_WAYLAND := 1
@@ -111,12 +117,8 @@ endif
 ifeq ($(XW_WAYLAND),1)
 WL_CFLAGS := $(shell pkg-config --cflags $(WL_PKGS)) -DXW_HAVE_WAYLAND=1
 WL_LIBS := $(shell pkg-config --libs $(WL_PKGS))
-ifeq ($(HAVE_GTK_LAYER),1)
-WL_CFLAGS += $(shell pkg-config --cflags gtk-layer-shell-0) -DXW_HAVE_GTK_LAYER_SHELL=1
-WL_LIBS += $(shell pkg-config --libs gtk-layer-shell-0)
-endif
 DAEMON_OBJ += $(WL_PROTO_OBJ)
-$(info xwallpaper: Wayland layer-shell support ON$(if $(filter 0,$(HAVE_GTK_LAYER)), -- WITHOUT gtk-layer-shell AND web-on-wayland IS disabled))
+$(info xwallpaper: Wayland layer-shell support ON (web-on-wayland deferred))
 else
 WL_CFLAGS :=
 WL_LIBS :=
@@ -124,7 +126,7 @@ $(info xwallpaper: Wayland layer-shell support OFF (need: $(WL_PKGS) libs + 'mak
 endif
 
 # wayland flags reach daemon objects only (protocol obj included above).
-$(DAEMON_OBJ): CFLAGS += $(WL_CFLAGS) $(PULSE_CFLAGS) $(JSONC_CFLAGS)
+$(DAEMON_OBJ): CFLAGS += $(WL_CFLAGS) $(PULSE_CFLAGS) $(JSONC_CFLAGS) $(WPE_CFLAGS)
 
 BINS := xwallpaper xwallpaperd
 
@@ -137,6 +139,7 @@ INTEG_BIN := tests/integration/test_x11 tests/integration/test_image \
              tests/integration/test_fullscreen_pause \
              tests/integration/test_web_audio \
              tests/integration/test_web_media \
+             tests/integration/test_web_wpe_platform \
              tests/integration/test_app_geom tests/integration/test_app_all \
              tests/integration/test_fill tests/integration/test_restore \
              tests/integration/test_reconfigure
@@ -155,7 +158,7 @@ xwallpaper: $(CLI_OBJ)
 	$(CC) $(LDFLAGS) -o $@ $(CLI_OBJ) $(SANITIZE)
 
 xwallpaperd: $(DAEMON_OBJ)
-	$(CC) $(LDFLAGS) -o $@ $(DAEMON_OBJ) $(LDLIBS) $(WL_LIBS) $(PULSE_LIBS) $(JSONC_LIBS) -lm
+	$(CC) $(LDFLAGS) -o $@ $(DAEMON_OBJ) $(LDLIBS) $(WL_LIBS) $(PULSE_LIBS) $(JSONC_LIBS) $(WPE_LIBS) -lm
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -166,7 +169,7 @@ HEADER_DEPS := src/cli.h src/backend.h src/xw_err.h src/proto.h \
   src/client.h src/state.h src/x11.h src/app.h src/backends.h \
   src/image_cache.h \
   src/wl.h src/daemon.h src/web_dir.h src/web_http.h src/web_props.h src/props_store.h src/web.h src/we_audio.h src/we_pulse.h src/we_pulse_policy.h src/we_media.h src/we_color.h \
-  src/keybinds.h src/osd.h \
+  src/keybinds.h src/osd.h src/web_wpe_platform.h \
   $(wildcard src/proto/*-client-protocol.h)
 $(CLI_OBJ) $(DAEMON_OBJ) \
   $(TEST_BIN) $(INTEG_BIN) $(WL_INTEG_BIN): $(HEADER_DEPS)
@@ -227,8 +230,11 @@ tests/test_wl: tests/test_wl.c src/wl.c src/cli.c src/web_dir.c
 test: $(TEST_BIN)
 	@for t in $(TEST_BIN); do echo "== $$t =="; ./$$t || exit 1; done
 
+tests/integration/test_web_wpe_platform: tests/integration/test_web_wpe_platform.c src/web_wpe_platform.o
+	$(CC) $(CFLAGS) $(WPE_CFLAGS) -o $@ $< src/web_wpe_platform.o $(shell pkg-config --libs x11) $(WPE_LIBS) -lm
+
 tests/integration/%: tests/integration/%.c $(filter-out src/dmain.o,$(DAEMON_OBJ))
-	$(CC) $(CFLAGS) $(WL_CFLAGS) $(PULSE_CFLAGS) $(JSONC_CFLAGS) -o $@ $< $(filter-out src/dmain.o,$(DAEMON_OBJ)) $(LDLIBS) $(WL_LIBS) $(PULSE_LIBS) $(JSONC_LIBS) -lm
+	$(CC) $(CFLAGS) $(WL_CFLAGS) $(PULSE_CFLAGS) $(JSONC_CFLAGS) $(WPE_CFLAGS) -o $@ $< $(filter-out src/dmain.o,$(DAEMON_OBJ)) $(LDLIBS) $(WL_LIBS) $(PULSE_LIBS) $(JSONC_LIBS) $(WPE_LIBS) -lm
 
 test-xvfb: $(BINS) $(INTEG_BIN)
 	@for t in $(INTEG_BIN); do \

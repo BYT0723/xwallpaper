@@ -66,7 +66,7 @@ typedef struct XWBackend XWBackend;
 struct XWBackend {
   const char *name;
   void *priv;
-  int uses_gtk; /* backend requires the GTK main context to be pumped */
+  int uses_glib; /* backend requires the GLib main context to be pumped */
   int (*init)(XWBackend *b, XWWindow *win, const XWBackendOpt *opt, XWError *err);
   int (*start)(XWBackend *b);
   void (*stop)(XWBackend *b);

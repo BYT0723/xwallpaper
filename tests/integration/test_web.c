@@ -8,12 +8,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/wait.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <glib.h>
-#include <gtk/gtk.h>
-#include <webkit2/webkit2.h>
+#include <wpe/webkit.h>
 #include <jsc/jsc.h>
 
 #include <X11/Xlib.h>
@@ -51,23 +51,8 @@ static void isolate_web_user_dirs(void) {
   setenv("XDG_CACHE_HOME", cache, 1);
 }
 
-static GtkWidget *find_web_view(void) {
-  GList *tops = gtk_window_list_toplevels();
-  GtkWidget *found = NULL;
-  for (GList *l = tops; l; l = l->next) {
-    GList *ch = gtk_container_get_children(GTK_CONTAINER(l->data));
-    for (GList *c = ch; c; c = c->next) {
-      if (WEBKIT_IS_WEB_VIEW(c->data)) {
-        found = GTK_WIDGET(c->data);
-        break;
-      }
-    }
-    g_list_free(ch);
-    if (found)
-      break;
-  }
-  g_list_free(tops);
-  return found;
+static WebKitWebView *find_web_view(void) {
+  return (WebKitWebView *)xw_web_view_for_tests(NULL);
 }
 
 /* Pump the GTK main context (the pattern the daemon uses) for up to secs. */
@@ -111,7 +96,7 @@ static void test_context_menu_blocked(void) {
   XWBackend backend = *tmpl;
   TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     guint sig = g_signal_lookup("context-menu", WEBKIT_TYPE_WEB_VIEW);
@@ -133,7 +118,7 @@ static void test_context_menu_blocked(void) {
  * animations and lets the software path paint blend modes correctly; the
  * default stays ON_DEMAND so unrelated wallpapers keep the Skia path. */
 static void test_web_no_accel_policy(void) {
-  TEST_BEGIN("web --no-accel sets the hardware acceleration policy");
+  TEST_BEGIN("web --no-accel uses SHM presentation");
 
   for (int want = 1; want >= 0; want--) {
     XWError err;
@@ -164,17 +149,15 @@ static void test_web_no_accel_policy(void) {
     XWBackend *tmpl = xw_web_backend_new();
     XWBackend backend = *tmpl;
     TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
-
-    GtkWidget *view = find_web_view();
-    TEST_CHECK(view != NULL);
-    if (view) {
-      WebKitSettings *st = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(view));
-      WebKitHardwareAccelerationPolicy policy =
-          webkit_settings_get_hardware_acceleration_policy(st);
-      TEST_CHECK_EQ_INT(policy, want ? WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER
-                                     : WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS);
+    TEST_CHECK_EQ_INT(backend.start(&backend), 0);
+    pump_gtk(dpy, 3);
+    if (want) {
+      TEST_CHECK(xw_web_shm_frames_for_tests(&backend) > 0);
+      TEST_CHECK_EQ_INT(xw_web_dma_frames_for_tests(&backend), 0);
+    } else {
+      TEST_CHECK(xw_web_dma_frames_for_tests(&backend) > 0);
+      TEST_CHECK_EQ_INT(xw_web_shm_frames_for_tests(&backend), 0);
     }
-
     backend.destroy(&backend);
     xw_x11_destroy_window(win);
   }
@@ -305,7 +288,7 @@ static void js_done_cb(GObject *o, GAsyncResult *r, gpointer ud) {
   out->done = 1;
 }
 
-static char *run_js_sync(GtkWidget *view, const char *script) {
+static char *run_js_sync(WebKitWebView *view, const char *script) {
   JsOut out;
   memset(&out, 0, sizeof(out));
   webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(view), script, -1,
@@ -351,16 +334,15 @@ static void test_storage_persistent(void) {
 
   pump_gtk(dpy, 3);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
-    WebKitWebContext *wctx =
-        webkit_web_view_get_context(WEBKIT_WEB_VIEW(view));
-    /* ephemeral contexts keep localStorage in memory only: wallpaper
+    WebKitNetworkSession *sess = webkit_web_view_get_network_session(view);
+    /* ephemeral sessions keep localStorage in memory only: wallpaper
      * settings would reset on every daemon restart. Must be disk-backed. */
-    TEST_CHECK(!webkit_web_context_is_ephemeral(wctx));
+    TEST_CHECK(!webkit_network_session_is_ephemeral(sess));
     WebKitWebsiteDataManager *man =
-        webkit_web_context_get_website_data_manager(wctx);
+        webkit_network_session_get_website_data_manager(sess);
     const char *datadir =
         webkit_website_data_manager_get_base_data_directory(man);
     /* per-wallpaper isolation: must not be the shared default location */
@@ -410,7 +392,7 @@ static void test_wallpaper_noninteractive(void) {
   XWBackend backend = *tmpl;
   TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (!view) {
     backend.destroy(&backend);
@@ -502,7 +484,7 @@ static void test_we_properties_delivered(void) {
 
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
@@ -520,7 +502,7 @@ static void test_we_properties_delivered(void) {
 /* Effective (native) level of a media element, which is what actually
  * reaches the audio device - as opposed to the level the page believes it
  * set. Two decimals because the master is applied as a multiplier. */
-static char *js_vol(GtkWidget *view, const char *expr) {
+static char *js_vol(WebKitWebView *view, const char *expr) {
   char js[256];
   snprintf(js, sizeof(js),
            "(function(){try{return window.__xwCtlRaw(%s).toFixed(2);}"
@@ -536,7 +518,7 @@ static void test_audio_control(void) {
   XWWindow *win;
   XWBackendOpt opt;
   XWBackend backend;
-  GtkWidget *view;
+  WebKitWebView *view;
   char *s;
   int i;
 
@@ -681,15 +663,8 @@ static void test_audio_control(void) {
 }
 
 /* A wallpaper.keys press only reaches the daemon if nothing nested in the
- * wallpaper window consumes it. X delivers the press to the deepest window
- * under the pointer - the WebKit view - and WebKit keeps GDK_KEY_PRESS_MASK on
- * it for in-page keyboard input, so X hands the press there and the daemon's
- * own wallpaper window never sees it. That made every binding on a web
- * wallpaper a silent no-op while video (mpv's window takes no keys) worked.
- * The backend must drop the key mask from the nested windows so the press
- * propagates up to the wallpaper window, which is where the daemon dispatches
- * from. The mask lives at the GDK level (GDK selects key input through XI2, so
- * the X server's core all_event_masks does not reflect it). */
+ * wallpaper window consumes it. WPE presents frames directly into the X11
+ * wallpaper window, so there must be no child window under it. */
 static void test_keys_not_swallowed(void) {
   XWError err;
   Display *dpy;
@@ -697,11 +672,10 @@ static void test_keys_not_swallowed(void) {
   XWWindow *win;
   XWBackendOpt opt;
   XWBackend backend;
-  GtkWidget *view;
-  GdkWindow *vw, *tw;
-  unsigned int vm = 0, tm = 0;
+  unsigned int nchildren = 1;
+  Window rroot = 0, rparent = 0, *children = NULL;
 
-  TEST_BEGIN("nested web windows do not swallow wallpaper.keys");
+  TEST_BEGIN("web presentation leaves no nested window swallowing keys");
   memset(&err, 0, sizeof(err));
   dpy = xw_x11_open_display(&err);
   TEST_CHECK(dpy != NULL);
@@ -732,19 +706,297 @@ static void test_keys_not_swallowed(void) {
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 4);
 
-  view = find_web_view();
-  TEST_CHECK(view != NULL);
+  TEST_CHECK(find_web_view() != NULL);
+  XSync(dpy, False);
+  if (XQueryTree(dpy, win->win, &rroot, &rparent, &children, &nchildren)) {
+    if (children)
+      XFree(children);
+    TEST_CHECK_EQ_INT(nchildren, 0);
+  }
+
+  backend.destroy(&backend);
+  xw_x11_destroy_window(win);
+}
+
+static int run_language_theme_case(const char *lc_all, const char *gtk_theme,
+                                   const char *enable_anim,
+                                   const char *gtk_theme_name,
+                                   const char *expected) {
+  char cfgroot[128], cfgdir[160], cfgfile[192];
+  snprintf(cfgroot, sizeof(cfgroot), "/tmp/opencode/xw-langcfg-%d",
+           (int)getpid());
+  snprintf(cfgdir, sizeof(cfgdir), "%s/gtk-3.0", cfgroot);
+  g_mkdir_with_parents(cfgdir, 0700);
+  snprintf(cfgfile, sizeof(cfgfile), "%s/settings.ini", cfgdir);
+  FILE *f = fopen(cfgfile, "w");
+  if (f) {
+    fprintf(f, "[Settings]\ngtk-enable-animations=%s\ngtk-theme-name=%s\n",
+            enable_anim, gtk_theme_name);
+    fclose(f);
+  }
+  setenv("XDG_CONFIG_HOME", cfgroot, 1);
+  unsetenv("DBUS_SESSION_BUS_ADDRESS");
+
+  XWError err;
+  memset(&err, 0, sizeof(err));
+  Display *dpy = xw_x11_open_display(&err);
+  if (!dpy)
+    return 1;
+  XWConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.target = XW_TARGET_GEOM;
+  cfg.have_geom = 1;
+  snprintf(cfg.name, sizeof(cfg.name), "weblocale");
+  cfg.geom_x = 0;
+  cfg.geom_y = 0;
+  cfg.geom_w = 400;
+  cfg.geom_h = 300;
+  XWWindow *win = xw_x11_create_window(dpy, &cfg, 0, 0, 400, 300, &err);
+  if (!win) {
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  setenv("LC_ALL", lc_all, 1);
+  setenv("GTK_THEME", gtk_theme, 1);
+
+  XWBackendOpt opt;
+  memset(&opt, 0, sizeof(opt));
+  opt.type = XW_BACKEND_WEB;
+  opt.path = "tests/data/webdir";
+  XWBackend backend = *xw_web_backend_new();
+  if (backend.init(&backend, win, &opt, &err) != 0) {
+    fprintf(stderr, "web init failed: %s\n", err.msg);
+    xw_x11_destroy_window(win);
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  WebKitWebView *view = find_web_view();
+  int ok = 0;
   if (view) {
-    vw = gtk_widget_get_window(view);
-    tw = gtk_widget_get_window(gtk_widget_get_toplevel(view));
-    TEST_CHECK(vw != NULL);
-    TEST_CHECK(tw != NULL);
-    if (vw)
-      vm = gdk_window_get_events(vw);
-    if (tw)
-      tm = gdk_window_get_events(tw);
-    TEST_CHECK((vm & GDK_KEY_PRESS_MASK) == 0);
-    TEST_CHECK((tm & GDK_KEY_PRESS_MASK) == 0);
+    webkit_web_view_load_html(WEBKIT_WEB_VIEW(view),
+        "<html><body><script>"
+        "document.title=navigator.language+'|'+navigator.languages.join(',')+"
+        "'|'+Intl.DateTimeFormat().resolvedOptions().locale+'|'+"
+        "(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')+"
+        "'|'+(matchMedia('(hover: hover)').matches?1:0)+"
+        "'|'+(matchMedia('(pointer: fine)').matches?1:0)+"
+        "'|'+(matchMedia('(prefers-reduced-motion: reduce)').matches?1:0)+"
+        "'|'+(matchMedia('(prefers-contrast: more)').matches?1:0);"
+        "</script></body></html>", NULL);
+    pump_gtk(dpy, 2);
+    const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
+    if (title && strcmp(title, expected) == 0)
+      ok = 1;
+    else
+      fprintf(stderr, "lang/theme: expected '%s', got '%s'\n", expected,
+              title ? title : "(null)");
+  }
+  backend.destroy(&backend);
+  xw_x11_destroy_window(win);
+  XCloseDisplay(dpy);
+  return ok ? 0 : 1;
+}
+
+static void test_web_origin_patch_port_collision(void) {
+  TEST_BEGIN("web storage origin patch only rewrites the port bytes");
+  guint8 origin[52];
+  memset(origin, 0, sizeof(origin));
+  for (int copy = 0; copy < 2; copy++) {
+    guint8 *p = origin + copy * 26;
+    static const guint8 head[24] = {
+        0x04, 0x00, 0x00, 0x00, 0x01, 'h', 't', 't',
+        'p',  0x09, 0x00, 0x00, 0x00, 0x01, '1', '2',
+        '7',  '.',  '0',  '.',  '0',  '.',  '1', 0x01};
+    memcpy(p, head, sizeof(head));
+    /* 29800 = 0x7468: low/high bytes look like "ht" after a marker byte. */
+    p[24] = 0x68;
+    p[25] = 0x74;
+  }
+  char src[128], dst[128];
+  snprintf(src, sizeof(src), "/tmp/opencode/xw-origin-%d.bin", (int)getpid());
+  snprintf(dst, sizeof(dst), "/tmp/opencode/xw-origin-%d.out", (int)getpid());
+  TEST_CHECK(g_file_set_contents(src, (const char *)origin, sizeof(origin),
+                                 NULL));
+  TEST_CHECK_EQ_INT(
+      xw_web_patch_origin_for_tests(src, dst, 29800, 29801), 0);
+  gchar *out = NULL;
+  gsize len = 0;
+  TEST_CHECK(g_file_get_contents(dst, &out, &len, NULL));
+  TEST_CHECK_EQ_INT((int)len, (int)sizeof(origin));
+  if (out && len == sizeof(origin)) {
+    for (int copy = 0; copy < 2; copy++) {
+      const guint8 *p = (const guint8 *)out + copy * 26;
+      TEST_CHECK(memcmp(p + 5, "http", 4) == 0);
+      TEST_CHECK_EQ_INT(p[24], 0x69);
+      TEST_CHECK_EQ_INT(p[25], 0x74);
+    }
+  }
+  g_free(out);
+  unlink(src);
+  unlink(dst);
+}
+
+static void test_web_language_and_theme(void) {
+  TEST_BEGIN("web sees system locale, theme and display preferences");
+  static const struct {
+    const char *lc_all;
+    const char *gtk_theme;
+    const char *enable_anim;
+    const char *theme_name;
+    const char *expected;
+  } cases[] = {
+      {"ja_JP.UTF-8", "Adwaita:dark", "false", "HighContrast",
+       "ja-JP|ja-JP|ja-JP|dark|1|1|1|1"},
+      {"zh_CN.UTF-8", "Adwaita:light", "true", "WhiteSur-Dark",
+       "zh-CN|zh-CN|zh-CN|light|1|1|0|0"},
+  };
+  for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
+    pid_t pid = fork();
+    if (pid < 0) {
+      TEST_FAIL("fork failed");
+      return;
+    }
+    if (pid == 0) {
+      int rc = run_language_theme_case(cases[i].lc_all, cases[i].gtk_theme,
+                                       cases[i].enable_anim,
+                                       cases[i].theme_name, cases[i].expected);
+      fflush(stdout);
+      fflush(stderr);
+      _exit(rc);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0)
+      TEST_FAIL("language/theme case %zu failed", i);
+  }
+}
+
+/* WPE presents directly into the wallpaper window, so the X11 window must
+ * select pointer buttons and the web backend must forward them to the WPEView. */
+static void send_x_motion(XWBackend *backend, Display *dpy, Window win, int x,
+                          int y) {
+  XEvent ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.xmotion.type = MotionNotify;
+  ev.xmotion.display = dpy;
+  ev.xmotion.window = win;
+  ev.xmotion.root = DefaultRootWindow(dpy);
+  ev.xmotion.x = x;
+  ev.xmotion.y = y;
+  ev.xmotion.x_root = x;
+  ev.xmotion.y_root = y;
+  ev.xmotion.time = 1000;
+  ev.xmotion.same_screen = True;
+  TEST_CHECK_EQ_INT(backend->on_event(backend, &ev), 1);
+}
+
+static void send_x_button(XWBackend *backend, Display *dpy, Window win, int type,
+                          unsigned int button, int x, int y) {
+  XEvent ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.xbutton.type = type;
+  ev.xbutton.display = dpy;
+  ev.xbutton.window = win;
+  ev.xbutton.root = DefaultRootWindow(dpy);
+  ev.xbutton.x = x;
+  ev.xbutton.y = y;
+  ev.xbutton.x_root = x;
+  ev.xbutton.y_root = y;
+  ev.xbutton.button = button;
+  /* XButtonEvent.state is the state before the event: a release still carries
+   * the released button's mask. */
+  if (type == ButtonRelease && button == 1)
+    ev.xbutton.state = Button1Mask;
+  ev.xbutton.time = 1100;
+  ev.xbutton.same_screen = True;
+  TEST_CHECK_EQ_INT(backend->on_event(backend, &ev), 1);
+}
+
+static void test_web_pointer_events(void) {
+  TEST_BEGIN("cursor move, click and wheel reach the web page");
+  XWError err;
+  memset(&err, 0, sizeof(err));
+  Display *dpy = xw_x11_open_display(&err);
+  TEST_CHECK(dpy != NULL);
+  if (!dpy)
+    return;
+
+  XWConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.target = XW_TARGET_GEOM;
+  cfg.have_geom = 1;
+  snprintf(cfg.name, sizeof(cfg.name), "webpointer");
+  cfg.geom_x = 0;
+  cfg.geom_y = 0;
+  cfg.geom_w = 400;
+  cfg.geom_h = 300;
+
+  XWWindow *win = xw_x11_create_window(dpy, &cfg, 0, 0, 400, 300, &err);
+  TEST_CHECK(win != NULL);
+  if (!win)
+    return;
+
+  XWindowAttributes attrs;
+  XGetWindowAttributes(dpy, win->win, &attrs);
+  TEST_CHECK((attrs.your_event_mask & ButtonPressMask) != 0);
+  TEST_CHECK((attrs.your_event_mask & ButtonReleaseMask) != 0);
+  TEST_CHECK((attrs.your_event_mask & PointerMotionMask) != 0);
+
+  XWBackendOpt opt;
+  memset(&opt, 0, sizeof(opt));
+  opt.type = XW_BACKEND_WEB;
+  opt.path = "tests/data/webdir";
+
+  XWBackend backend = *xw_web_backend_new();
+  TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
+  WebKitWebView *view = find_web_view();
+  TEST_CHECK(view != NULL);
+  if (!view) {
+    backend.destroy(&backend);
+    xw_x11_destroy_window(win);
+    return;
+  }
+  webkit_web_view_load_html(WEBKIT_WEB_VIEW(view),
+      "<html><body><script>"
+      "window.__ev=[];"
+      "function r(s){window.__ev.push(s);document.title=window.__ev.join('|');}"
+      "document.addEventListener('pointermove',function(e){"
+      "if(!window.__mv){window.__mv=1;r('MOVE:'+Math.round(e.clientX)+','+Math.round(e.clientY));}});"
+      "document.addEventListener('pointerdown',function(e){"
+      "r('PD:'+e.button+':'+Math.round(e.clientX)+','+Math.round(e.clientY));});"
+      "document.addEventListener('pointerup',function(e){"
+      "r('PU:'+e.button+':'+Math.round(e.clientX)+','+Math.round(e.clientY));});"
+      "document.addEventListener('click',function(e){"
+      "r('CL:'+e.button+':'+Math.round(e.clientX)+','+Math.round(e.clientY));});"
+      "document.addEventListener('wheel',function(e){"
+      "r('WHEEL:'+Math.round(e.deltaY));});"
+      "</script></body></html>", NULL);
+  pump_gtk(dpy, 2);
+
+  send_x_motion(&backend, dpy, win->win, 120, 90);
+  pump_gtk(dpy, 1);
+  const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
+  TEST_CHECK(title != NULL && strstr(title, "MOVE:120,90") != NULL);
+
+  send_x_button(&backend, dpy, win->win, ButtonPress, 1, 120, 90);
+  pump_gtk(dpy, 1);
+  title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
+  TEST_CHECK(title != NULL && strstr(title, "PD:0:120,90") != NULL);
+
+  send_x_button(&backend, dpy, win->win, ButtonRelease, 1, 120, 90);
+  pump_gtk(dpy, 1);
+  title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
+  TEST_CHECK(title != NULL && strstr(title, "PU:0:120,90") != NULL);
+  TEST_CHECK(title != NULL && strstr(title, "CL:0:120,90") != NULL);
+
+  send_x_button(&backend, dpy, win->win, ButtonPress, 5, 120, 90);
+  pump_gtk(dpy, 1);
+  title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
+  TEST_CHECK(title != NULL && strstr(title, "WHEEL:") != NULL);
+  const char *wh = title ? strstr(title, "WHEEL:") : NULL;
+  if (wh) {
+    int dy = atoi(wh + 6);
+    TEST_CHECK(dy > 0);
   }
 
   backend.destroy(&backend);
@@ -787,7 +1039,7 @@ static void test_we_props_list_set(void) {
 
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
 
   /* list shows all three fixture properties with their default values */
@@ -1130,14 +1382,14 @@ static void test_web_reload_isolates_context(void) {
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 2);
 
-  GtkWidget *v0 = find_web_view();
+  WebKitWebView *v0 = find_web_view();
   TEST_CHECK(v0 != NULL);
   WebKitWebContext *c0 = v0 ? webkit_web_view_get_context(WEBKIT_WEB_VIEW(v0)) : NULL;
   char d0[1024] = {0};
   if (v0) {
     WebKitWebsiteDataManager *m =
-        webkit_web_context_get_website_data_manager(
-            webkit_web_view_get_context(WEBKIT_WEB_VIEW(v0)));
+        webkit_network_session_get_website_data_manager(
+            webkit_web_view_get_network_session(v0));
     const char *dd = m ? webkit_website_data_manager_get_base_data_directory(m) : NULL;
     if (dd)
       snprintf(d0, sizeof(d0), "%s", dd);
@@ -1150,7 +1402,7 @@ static void test_web_reload_isolates_context(void) {
   memset(&err, 0, sizeof(err));
   TEST_CHECK_EQ_INT(backend.reload(&backend, &opt, &err), 0);
   pump_gtk(dpy, 2);
-  GtkWidget *v1 = find_web_view();
+  WebKitWebView *v1 = find_web_view();
   TEST_CHECK(v1 != NULL);
   WebKitWebContext *c1 = v1 ? webkit_web_view_get_context(WEBKIT_WEB_VIEW(v1)) : NULL;
   TEST_CHECK(v1 == v0);
@@ -1164,12 +1416,12 @@ static void test_web_reload_isolates_context(void) {
   memset(&err, 0, sizeof(err));
   TEST_CHECK_EQ_INT(backend.reload(&backend, &opt, &err), 0);
   pump_gtk(dpy, 2);
-  GtkWidget *v2 = find_web_view();
+  WebKitWebView *v2 = find_web_view();
   TEST_CHECK(v2 != NULL);
   if (v2) {
     WebKitWebsiteDataManager *m =
-        webkit_web_context_get_website_data_manager(
-            webkit_web_view_get_context(WEBKIT_WEB_VIEW(v2)));
+        webkit_network_session_get_website_data_manager(
+            webkit_web_view_get_network_session(v2));
     const char *dd = m ? webkit_website_data_manager_get_base_data_directory(m) : NULL;
     TEST_CHECK(dd != NULL && d0[0] && strcmp(dd, d0) != 0);
   }
@@ -1290,7 +1542,7 @@ static void test_web_unity_wasm_headers(void) {
 
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     const char *uri = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view));
@@ -1344,7 +1596,7 @@ static void test_web_file_prop_aliased(void) {
 
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
@@ -1418,7 +1670,7 @@ static void test_web_http_port_stable(void) {
   TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 3);
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view)
     p1 = uri_port(webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view)));
@@ -1537,7 +1789,7 @@ static void test_web_storage_survives_port_conflict(void) {
   TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 4);
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view)
     p1 = uri_port(webkit_web_view_get_uri(WEBKIT_WEB_VIEW(view)));
@@ -1596,11 +1848,11 @@ static void test_web_storage_survives_port_conflict(void) {
 
 /* One-shot file:// -> http localStorage migration: file-era keys seeded
  * over file:// must show up in the http page after start, exactly once. */
-static const char *web_title_of(GtkWidget *view) {
+static const char *web_title_of(WebKitWebView *view) {
   return webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
 }
 
-static int web_wait_title(Display *dpy, GtkWidget *view, const char *want,
+static int web_wait_title(Display *dpy, WebKitWebView *view, const char *want,
                           int secs) {
   for (int i = 0; i < secs; i++) {
     pump_gtk(dpy, 1);
@@ -1642,7 +1894,7 @@ static void test_web_migrate_file_storage(void) {
   XWBackend backend = *tmpl;
   TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (!view) {
     backend.destroy(&backend);
@@ -1710,7 +1962,7 @@ static void test_web_media_autoplay(void) {
   TEST_CHECK_EQ_INT(backend.init(&backend, win, &opt, &err), 0);
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     /* wait until the audio play() resolved and the video clock pinned
@@ -1771,7 +2023,7 @@ static void test_web_view_mute_follows_ctl(void) {
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 4);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     TEST_CHECK(webkit_web_view_get_is_muted(WEBKIT_WEB_VIEW(view)));
@@ -1838,7 +2090,7 @@ static void test_we_general_and_paused(void) {
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (!view) {
     backend.destroy(&backend);
@@ -1907,7 +2159,7 @@ static void test_we_general_fps_absent(void) {
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
@@ -1952,7 +2204,7 @@ static void test_we_dir_ondemand(void) {
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
@@ -2026,7 +2278,7 @@ static void test_we_dir_fetchall(void) {
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
@@ -2115,7 +2367,7 @@ static void test_we_dir_default_external(void) {
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
@@ -2187,7 +2439,7 @@ static void test_we_combo_text(void) {
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     XWError serr;
@@ -2239,7 +2491,7 @@ static void test_we_stub_globals(void) {
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
@@ -2307,7 +2559,7 @@ static void test_we_dir_fetchall_before_load(void) {
   TEST_CHECK_EQ_INT(backend.start(&backend), 0);
   pump_gtk(dpy, 6);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));
@@ -2327,6 +2579,8 @@ static void test_we_dir_fetchall_before_load(void) {
 int main(void) {
   isolate_web_user_dirs();
   TEST_SUITE("web backend (Xvfb)");
+  test_web_origin_patch_port_collision();
+  test_web_language_and_theme();
   test_web_no_accel_policy();
   test_web_gst_playbin3_pinned();
   test_web_paints();
@@ -2357,5 +2611,6 @@ int main(void) {
   test_we_combo_text();
   test_we_stub_globals();
   test_we_dir_fetchall_before_load();
+  test_web_pointer_events();
   TEST_SUMMARY();
 }

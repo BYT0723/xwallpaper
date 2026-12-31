@@ -8,8 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <glib.h>
-#include <gtk/gtk.h>
-#include <webkit2/webkit2.h>
+#include <wpe/webkit.h>
 
 #include <X11/Xlib.h>
 
@@ -25,23 +24,8 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-static GtkWidget *find_web_view(void) {
-  GList *tops = gtk_window_list_toplevels();
-  GtkWidget *found = NULL;
-  for (GList *l = tops; l; l = l->next) {
-    GList *ch = gtk_container_get_children(GTK_CONTAINER(l->data));
-    for (GList *c = ch; c; c = c->next) {
-      if (WEBKIT_IS_WEB_VIEW(c->data)) {
-        found = GTK_WIDGET(c->data);
-        break;
-      }
-    }
-    g_list_free(ch);
-    if (found)
-      break;
-  }
-  g_list_free(tops);
-  return found;
+static WebKitWebView *find_web_view(void) {
+  return (WebKitWebView *)xw_web_view_for_tests(NULL);
 }
 
 static void pump_gtk(Display *dpy, int secs) {
@@ -106,7 +90,7 @@ static void test_audio_listener_end_to_end(void) {
   xw_web_we_push(bins);
   pump_gtk(dpy, 2);
 
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   TEST_CHECK(view != NULL);
   if (view) {
     const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(view));

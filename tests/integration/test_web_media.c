@@ -6,8 +6,7 @@
 #include <string.h>
 
 #include <glib.h>
-#include <gtk/gtk.h>
-#include <webkit2/webkit2.h>
+#include <wpe/webkit.h>
 
 #include <X11/Xlib.h>
 
@@ -18,23 +17,8 @@
 #include "../../src/cli.h"
 #include "../../src/web.h"
 
-static GtkWidget *find_web_view(void) {
-  GList *tops = gtk_window_list_toplevels();
-  GtkWidget *found = NULL;
-  for (GList *l = tops; l; l = l->next) {
-    GList *ch = gtk_container_get_children(GTK_CONTAINER(l->data));
-    for (GList *c = ch; c; c = c->next) {
-      if (WEBKIT_IS_WEB_VIEW(c->data)) {
-        found = GTK_WIDGET(c->data);
-        break;
-      }
-    }
-    g_list_free(ch);
-    if (found)
-      break;
-  }
-  g_list_free(tops);
-  return found;
+static WebKitWebView *find_web_view(void) {
+  return (WebKitWebView *)xw_web_view_for_tests(NULL);
 }
 
 static void pump_gtk(Display *dpy, int secs) {
@@ -48,7 +32,7 @@ static void pump_gtk(Display *dpy, int secs) {
 }
 
 static const char *page_title(void) {
-  GtkWidget *view = find_web_view();
+  WebKitWebView *view = find_web_view();
   return view ? webkit_web_view_get_title(WEBKIT_WEB_VIEW(view)) : NULL;
 }
 
