@@ -2,6 +2,7 @@
 #include <X11/Xutil.h>
 #include <X11/extensions/Xpresent.h>
 #include <dirent.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -13,6 +14,75 @@
 
 #define DRM_XRGB8888 0x34325258u
 #define DRM_ARGB8888 0x34325241u
+
+static int damage_validate_cases(void) {
+  xcb_rectangle_t out[8];
+  WPERectangle r[6];
+  if (xw_wpe_damage_normalize(NULL, 1, 320, 240, out, 8) != 0)
+    return 0;
+  if (xw_wpe_damage_normalize((WPERectangle[]){{0, 0, 10, 10}}, 0, 320, 240,
+                              out, 8) != 0)
+    return 0;
+  if (xw_wpe_damage_normalize((WPERectangle[]){{0, 0, 10, 10}}, 1, 0, 240,
+                              out, 8) != 0)
+    return 0;
+  if (xw_wpe_damage_normalize((WPERectangle[]){{0, 0, 10, 10}}, 1, 320, -1,
+                              out, 8) != 0)
+    return 0;
+
+  r[0] = (WPERectangle){0, 0, 0, 10};
+  r[1] = (WPERectangle){0, 0, 10, 0};
+  r[2] = (WPERectangle){0, 0, -5, 10};
+  r[3] = (WPERectangle){0, 0, 10, -5};
+  r[4] = (WPERectangle){320, 0, 10, 10};
+  r[5] = (WPERectangle){-10, 0, 5, 10};
+  if (xw_wpe_damage_normalize(r, 6, 320, 240, out, 8) != 0)
+    return 0;
+
+  r[0] = (WPERectangle){0, 240, 10, 10};
+  r[1] = (WPERectangle){0, -10, 10, 5};
+  r[2] = (WPERectangle){400, 400, 10, 10};
+  if (xw_wpe_damage_normalize(r, 3, 320, 240, out, 8) != 0)
+    return 0;
+
+  r[0] = (WPERectangle){-10, -20, 50, 40};
+  if (xw_wpe_damage_normalize(r, 1, 320, 240, out, 8) != 1 ||
+      out[0].x != 0 || out[0].y != 0 || out[0].width != 40 ||
+      out[0].height != 20)
+    return 0;
+
+  r[0] = (WPERectangle){300, 220, 100, 100};
+  if (xw_wpe_damage_normalize(r, 1, 320, 240, out, 8) != 1 ||
+      out[0].x != 300 || out[0].y != 220 || out[0].width != 20 ||
+      out[0].height != 20)
+    return 0;
+
+  r[0] = (WPERectangle){-5, 10, 20, 30};
+  r[1] = (WPERectangle){100, 100, 0, 5};
+  r[2] = (WPERectangle){310, 230, 50, 50};
+  if (xw_wpe_damage_normalize(r, 3, 320, 240, out, 8) != 2 ||
+      out[0].x != 0 || out[0].y != 10 || out[0].width != 15 ||
+      out[0].height != 30 || out[1].x != 310 || out[1].y != 230 ||
+      out[1].width != 10 || out[1].height != 10)
+    return 0;
+  if (xw_wpe_damage_normalize(r, 3, 320, 240, out, 1) != 1)
+    return 0;
+
+  r[0] = (WPERectangle){200, 100, INT_MAX, INT_MAX};
+  r[1] = (WPERectangle){INT_MAX, INT_MAX, INT_MAX, INT_MAX};
+  r[2] = (WPERectangle){INT_MIN, INT_MIN, INT_MAX, INT_MAX};
+  if (xw_wpe_damage_normalize(r, 3, 320, 240, out, 8) != 1 ||
+      out[0].x != 200 || out[0].y != 100 || out[0].width != 120 ||
+      out[0].height != 140)
+    return 0;
+
+  r[0] = (WPERectangle){0, 0, 320, 240};
+  if (xw_wpe_damage_normalize(r, 1, 320, 240, out, 8) != 1 ||
+      out[0].x != 0 || out[0].y != 0 || out[0].width != 320 ||
+      out[0].height != 240)
+    return 0;
+  return 1;
+}
 
 static int direct_validate_cases(void) {
   int depth = 0, bpp = 0;
@@ -499,6 +569,10 @@ static int run_case(int no_accel, int expect_dma, int disable_dri3, int fault) {
 }
 
 int main(void) {
+  if (!damage_validate_cases()) {
+    fprintf(stderr, "damage rectangle normalization failed\n");
+    return 1;
+  }
   if (!direct_validate_cases()) {
     fprintf(stderr, "direct format/layout validation failed\n");
     return 1;

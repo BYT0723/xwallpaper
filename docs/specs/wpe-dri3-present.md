@@ -136,8 +136,9 @@ to SHM.
 - Separate presentation thread / off-main-thread callbacks.
 - DRI3 1.0 single-plane-only older-server support (those servers use Option
   A/SHM unless the multi-plane+modifier path is available).
-- Partial-damage Present regions and client-side scaling, rotation, format
-  conversion, or color management.
+- Client-side scaling, rotation, format conversion, or color management
+  (partial-damage Present regions are implemented in
+  `docs/specs/wpe-damage-regions.md`).
 - Direct DRM/KMS scanout or forcing Xorg/compositor bypass; Wayland web
   presentation; video backend presentation reuse.
 - Multiple views per display/toplevel.
@@ -158,10 +159,13 @@ to SHM.
   the event cookie once and dispatches by window/serial, so multiple web
   wallpapers do not consume each other's completion events.
 - Each pending frame keeps strong references to the WPE view and buffer, the
-  DRI3 pixmap, an X Sync idle fence, and (when waiting) the WPE rendering
-  sync_file fd plus its GLib source. Completion or teardown removes the GLib
-  source, closes any waiting fd, destroys the idle fence/pixmap, sets the WPE
-  release fence before `wpe_view_buffer_released`, and unrefs the frame.
+  DRI3 pixmap, an optional XFixes damage region, an X Sync idle fence, and
+  (when waiting) the WPE rendering sync_file fd plus its GLib source. Partial
+  damage from WPE is clipped and used for both Present valid/update areas when
+  XFixes is available; missing or full-window damage falls back to `XCB_NONE`.
+  Completion or teardown removes the GLib source, closes any waiting fd,
+  destroys the idle fence/region/pixmap, sets the WPE release fence before
+  `wpe_view_buffer_released`, and unrefs the frame.
 - WPE explicit sync advertises `use_explicit_sync` only when DRI3/Present
   direct presentation and `EGL_ANDROID_native_fence_sync` /
   `eglDupNativeFenceFDANDROID` are available and `--no-accel` is off.

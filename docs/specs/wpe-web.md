@@ -154,9 +154,11 @@ non-obvious lifetime/sync rules.
   `docs/specs/wpe-dri3-present.md`) presents compatible `WPEBufferDMABuf`
   frames as DRI3 pixmaps without client GLES draw/swap. Present submission is
   asynchronous and FIFO, driven by XPresent IdleNotify; teardown drains idle
-  fences. WPE explicit sync watches rendering sync_file fds through GLib and
-  attaches signaled EGL native-fence release fds when
-  `EGL_ANDROID_native_fence_sync` is available. Unsupported formats,
+  fences. WPE damage rectangles are clipped and used as both Present
+  valid/update regions through XFixes when available, with full-window
+  fallback otherwise (`docs/specs/wpe-damage-regions.md`). WPE explicit sync
+  watches rendering sync_file fds through GLib and attaches signaled EGL
+  native-fence release fds when `EGL_ANDROID_native_fence_sync` is available. Unsupported formats,
   modifiers, visuals, mismatched buffer sizes, or missing DRI3 >= 1.2 /
   Present capability fall back to option A: DMA-BUF frames are imported with
   `wpe_buffer_import_to_egl_image()` and drawn with a small GLES2 shader into

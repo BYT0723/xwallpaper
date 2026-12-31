@@ -50,6 +50,7 @@ struct _XWWpeDisplay {
   int egl_ok;
   int explicit_ok;
   xcb_connection_t *xcb;
+  int xfixes_ok;
   int direct_ok;
   uint32_t direct_serial;
   int present_opcode;

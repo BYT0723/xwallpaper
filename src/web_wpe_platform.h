@@ -4,6 +4,7 @@
 #include <wpe/wpe-platform.h>
 
 #include <stdint.h>
+#include <xcb/xcb.h>
 
 #include "x11.h"
 
@@ -40,5 +41,9 @@ int xw_wpe_dri3_map_format(uint32_t drm_format, int window_argb, int *depth,
 int xw_wpe_dri3_validate_layout(int width, int height, int n_planes,
                                 const int *fds, const uint32_t *strides,
                                 const uint32_t *offsets);
+guint xw_wpe_damage_normalize(const WPERectangle *damage_rects,
+                              guint n_damage_rects, int window_width,
+                              int window_height, xcb_rectangle_t *out,
+                              guint out_cap);
 
 #endif

@@ -81,7 +81,7 @@ sudo apt install build-essential pkg-config \
   libimlib2-dev libmpv-dev libwpewebkit-2.0-dev \
   libegl-dev libgles-dev libgdk-pixbuf-2.0-dev libjson-c-dev \
   libx11-xcb-dev libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev \
-  libxpresent-dev
+  libxcb-xfixes0-dev libxpresent-dev
 ```
 
 > `libmpv-dev` is a standalone package and does not pull in the `mpv` player binary.
