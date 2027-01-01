@@ -348,8 +348,8 @@ int xw_daemon_main(void) {
 
     gint gprio = G_PRIORITY_DEFAULT, gtimeout = -1;
     g_main_context_prepare(NULL, &gprio);
-    GPollFD gfds[8];
-    int gnfds = g_main_context_query(NULL, gprio, &gtimeout, gfds, 8);
+    GPollFD gfds[32];
+    int gnfds = g_main_context_query(NULL, gprio, &gtimeout, gfds, 32);
 
     struct pollfd fds[2 + gnfds];
     int nfds = 0;

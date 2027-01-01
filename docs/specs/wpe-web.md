@@ -63,8 +63,9 @@ Debug:      make DEBUG=1
 - `src/web_wpe_egl.c` — EGL X11 surface/context and DMA-BUF shader fallback.
 - `src/web_wpe_present.c` — DRI3/Present direct presentation, async pending
   frames, explicit sync fences, and presentation counters.
-- `src/web_wpe_settings.c` — system locale, theme, animation, and contrast
-  settings forwarded to WPE.
+- `src/web_wpe_settings.c` + `src/web_xsettings.c/.h` — system locale, theme,
+  animation, and contrast settings forwarded to WPE, plus event-driven
+  watchers (GSettings, XSettings, XDG portal, GTK `settings.ini`).
 - `src/web.c` — port WebKitGTK calls to WPE WebKit equivalents; remove GTK/GDK
   window and `XReparentWindow`. The Wayland GTK/`gtk-layer-shell` web path is
   deferred with WPE Wayland.
@@ -190,8 +191,13 @@ non-obvious lifetime/sync rules.
   hover)` / `(pointer: fine)` match a desktop browser) and fills
   `WPE_SETTING_DARK_MODE`, `REDUCED_MOTION`, `INTERFACE_CONTRAST`,
   `FONT_NAME`, `FONT_ANTIALIAS`, `FONT_HINTING_STYLE` and
-  `FONT_SUBPIXEL_LAYOUT` from `GTK_THEME`, GSettings, or GTK `settings.ini`
-  before creating the WebView.
+  `FONT_SUBPIXEL_LAYOUT` from `GTK_THEME`, GSettings, XSettings (`Net/ThemeName`),
+  the XDG appearance portal, or GTK `settings.ini` before creating the
+  WebView. Changes are watched without polling: GSettings `changed` signals,
+  XSettings property/selection events through XFixes, portal
+  `SettingChanged`, and `GFileMonitor` on the GTK config directories. Events
+  are debounced and reapplied to every active WPE display, so pages receive
+  `prefers-color-scheme` changes without a reload.
 - X11 pointer input: the wallpaper window selects button/motion events and
   `web_on_event` translates them to `WPEEvent` pointer move/enter/leave,
   button press/release and wheel scroll events sent to the `WPEView`. X11

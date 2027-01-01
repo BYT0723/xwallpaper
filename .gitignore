@@ -41,6 +41,7 @@ tasks/
 /tests/test_osd
 /tests/test_web_http
 /tests/test_web_dir_scan
+/tests/test_web_xsettings
 
 # web engine bench (manual only, see docs/specs/web-engine-eval.md)
 bench/web-engine/wbench-4.1

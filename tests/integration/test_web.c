@@ -24,6 +24,7 @@
 #include "../../src/backends.h"
 #include "../../src/props_store.h"
 #include "../../src/web.h"
+#include "../../src/web_wpe_settings.h"
 #include "../../src/x11.h"
 #include "../../src/cli.h"
 
@@ -795,6 +796,364 @@ static int run_language_theme_case(const char *lc_all, const char *gtk_theme,
   xw_x11_destroy_window(win);
   XCloseDisplay(dpy);
   return ok ? 0 : 1;
+}
+
+static void set_xsettings_theme(Display *dpy, Window owner, const char *theme) {
+  const char *key = "Net/ThemeName";
+  size_t key_len = strlen(key);
+  size_t name_pad = (key_len + 3) & ~(size_t)3;
+  size_t val_len = strlen(theme);
+  size_t val_pad = (val_len + 3) & ~(size_t)3;
+  size_t len = 12 + 4 + name_pad + 4 + 4 + val_pad;
+  unsigned char *buf = calloc(1, len);
+  if (!buf)
+    return;
+  buf[0] = 0;
+  uint32_t serial = 1, count = 1, vlen = (uint32_t)val_len;
+  memcpy(buf + 4, &serial, 4);
+  memcpy(buf + 8, &count, 4);
+  size_t pos = 12;
+  buf[pos] = 1;
+  uint16_t klen = (uint16_t)key_len;
+  memcpy(buf + pos + 2, &klen, 2);
+  pos += 4;
+  memcpy(buf + pos, key, key_len);
+  pos += name_pad;
+  memcpy(buf + pos, &serial, 4);
+  pos += 4;
+  memcpy(buf + pos, &vlen, 4);
+  pos += 4;
+  memcpy(buf + pos, theme, val_len);
+  Atom atom = XInternAtom(dpy, "_XSETTINGS_SETTINGS", False);
+  XChangeProperty(dpy, owner, atom, atom, 8, PropModeReplace, buf,
+                  (int)len);
+  XSync(dpy, False);
+  free(buf);
+}
+
+static int pump_until_title(Display *dpy, WebKitWebView *view,
+                            const char *want, int secs) {
+  gint64 deadline = g_get_monotonic_time() + (gint64)secs * 1000 * 1000;
+  while (g_get_monotonic_time() < deadline) {
+    while (XPending(dpy) > 0) {
+      XEvent ev;
+      XNextEvent(dpy, &ev);
+      xw_wpe_settings_handle_xevent(&ev);
+    }
+    g_main_context_iteration(NULL, FALSE);
+    XSync(dpy, False);
+    const char *title = webkit_web_view_get_title(view);
+    if (title && strcmp(title, want) == 0)
+      return 1;
+    g_usleep(10000);
+  }
+  return 0;
+}
+
+static int run_live_xsettings_case(void) {
+  char cfgroot[128];
+  snprintf(cfgroot, sizeof(cfgroot), "/tmp/opencode/xw-livecfg-%d",
+           (int)getpid());
+  g_mkdir_with_parents(cfgroot, 0700);
+  setenv("XDG_CONFIG_HOME", cfgroot, 1);
+  unsetenv("DBUS_SESSION_BUS_ADDRESS");
+  unsetenv("GTK_THEME");
+
+  XWError err;
+  memset(&err, 0, sizeof(err));
+  Display *dpy = xw_x11_open_display(&err);
+  if (!dpy)
+    return 1;
+  XWConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.target = XW_TARGET_GEOM;
+  cfg.have_geom = 1;
+  snprintf(cfg.name, sizeof(cfg.name), "weblive");
+  cfg.geom_x = 0;
+  cfg.geom_y = 0;
+  cfg.geom_w = 400;
+  cfg.geom_h = 300;
+  XWWindow *win = xw_x11_create_window(dpy, &cfg, 0, 0, 400, 300, &err);
+  if (!win) {
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  Window mgr = XCreateSimpleWindow(dpy, DefaultRootWindow(dpy), 0, 0, 1, 1,
+                                   0, 0, 0);
+  Atom sel = XInternAtom(dpy, "_XSETTINGS_S0", False);
+  XSetSelectionOwner(dpy, sel, mgr, CurrentTime);
+  set_xsettings_theme(dpy, mgr, "WhiteSur-Light");
+
+  XWBackendOpt opt;
+  memset(&opt, 0, sizeof(opt));
+  opt.type = XW_BACKEND_WEB;
+  opt.path = "tests/data/webdir";
+  XWBackend backend = *xw_web_backend_new();
+  if (backend.init(&backend, win, &opt, &err) != 0) {
+    fprintf(stderr, "web init failed: %s\n", err.msg);
+    XDestroyWindow(dpy, mgr);
+    xw_x11_destroy_window(win);
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  WebKitWebView *view = (WebKitWebView *)xw_web_view_for_tests(NULL);
+  int ok = 0;
+  if (view) {
+    webkit_web_view_load_html(
+        view,
+        "<html><body><script>"
+        "function q(){return matchMedia('(prefers-color-scheme: dark)')"
+        ".matches?'dark':'light'}"
+        "document.title='init:'+q();"
+        "matchMedia('(prefers-color-scheme: dark)').addEventListener("
+        "'change',function(){document.title='changed:'+q()});"
+        "</script></body></html>",
+        NULL);
+    if (pump_until_title(dpy, view, "init:light", 3)) {
+      set_xsettings_theme(dpy, mgr, "WhiteSur-Dark");
+      if (pump_until_title(dpy, view, "changed:dark", 3)) {
+        set_xsettings_theme(dpy, mgr, "WhiteSur-Light");
+        if (pump_until_title(dpy, view, "changed:light", 3))
+          ok = 1;
+      }
+    }
+    if (!ok) {
+      const char *title = webkit_web_view_get_title(view);
+      fprintf(stderr, "live xsettings: unexpected title '%s'\n",
+              title ? title : "(null)");
+    }
+  }
+  backend.destroy(&backend);
+  XDestroyWindow(dpy, mgr);
+  xw_x11_destroy_window(win);
+  XCloseDisplay(dpy);
+  return ok ? 0 : 1;
+}
+
+static void test_web_live_xsettings_theme(void) {
+  TEST_BEGIN("web updates prefers-color-scheme on live XSettings change");
+  pid_t pid = fork();
+  if (pid < 0) {
+    TEST_FAIL("fork failed");
+    return;
+  }
+  if (pid == 0) {
+    int rc = run_live_xsettings_case();
+    fflush(stdout);
+    fflush(stderr);
+    _exit(rc);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
+      WEXITSTATUS(status) != 0)
+    TEST_FAIL("live xsettings case failed");
+}
+
+static void write_gtk3_theme(const char *cfgroot, const char *theme) {
+  char dir[256], path[320];
+  snprintf(dir, sizeof(dir), "%s/gtk-3.0", cfgroot);
+  g_mkdir_with_parents(dir, 0700);
+  snprintf(path, sizeof(path), "%s/settings.ini", dir);
+  g_file_set_contents(path, theme, -1, NULL);
+}
+
+static int run_live_config_case(void) {
+  char cfgroot[128];
+  snprintf(cfgroot, sizeof(cfgroot), "/tmp/opencode/xw-livefile-%d",
+           (int)getpid());
+  g_mkdir_with_parents(cfgroot, 0700);
+  write_gtk3_theme(
+      cfgroot,
+      "[Settings]\ngtk-theme-name=WhiteSur-Light\n");
+  setenv("XDG_CONFIG_HOME", cfgroot, 1);
+  unsetenv("DBUS_SESSION_BUS_ADDRESS");
+  unsetenv("GTK_THEME");
+
+  XWError err;
+  memset(&err, 0, sizeof(err));
+  Display *dpy = xw_x11_open_display(&err);
+  if (!dpy)
+    return 1;
+  XWConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.target = XW_TARGET_GEOM;
+  cfg.have_geom = 1;
+  snprintf(cfg.name, sizeof(cfg.name), "webfile");
+  cfg.geom_x = 0;
+  cfg.geom_y = 0;
+  cfg.geom_w = 400;
+  cfg.geom_h = 300;
+  XWWindow *win = xw_x11_create_window(dpy, &cfg, 0, 0, 400, 300, &err);
+  if (!win) {
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  XWBackendOpt opt;
+  memset(&opt, 0, sizeof(opt));
+  opt.type = XW_BACKEND_WEB;
+  opt.path = "tests/data/webdir";
+  XWBackend backend = *xw_web_backend_new();
+  if (backend.init(&backend, win, &opt, &err) != 0) {
+    fprintf(stderr, "web init failed: %s\n", err.msg);
+    xw_x11_destroy_window(win);
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  WebKitWebView *view = (WebKitWebView *)xw_web_view_for_tests(NULL);
+  int ok = 0;
+  if (view) {
+    webkit_web_view_load_html(
+        view,
+        "<html><body><script>"
+        "function q(){return matchMedia('(prefers-color-scheme: dark)')"
+        ".matches?'dark':'light'}"
+        "document.title='init:'+q();"
+        "matchMedia('(prefers-color-scheme: dark)').addEventListener("
+        "'change',function(){document.title='changed:'+q()});"
+        "</script></body></html>",
+        NULL);
+    if (pump_until_title(dpy, view, "init:light", 3)) {
+      write_gtk3_theme(
+          cfgroot,
+          "[Settings]\ngtk-theme-name=WhiteSur-Dark\n");
+      if (pump_until_title(dpy, view, "changed:dark", 3)) {
+        write_gtk3_theme(
+            cfgroot,
+            "[Settings]\ngtk-theme-name=WhiteSur-Light\n");
+        if (pump_until_title(dpy, view, "changed:light", 3))
+          ok = 1;
+      }
+    }
+    if (!ok) {
+      const char *title = webkit_web_view_get_title(view);
+      fprintf(stderr, "live settings.ini: unexpected title '%s'\n",
+              title ? title : "(null)");
+    }
+  }
+  backend.destroy(&backend);
+  xw_x11_destroy_window(win);
+  XCloseDisplay(dpy);
+  return ok ? 0 : 1;
+}
+
+static void test_web_live_settings_ini_theme(void) {
+  TEST_BEGIN("web updates prefers-color-scheme on live settings.ini change");
+  pid_t pid = fork();
+  if (pid < 0) {
+    TEST_FAIL("fork failed");
+    return;
+  }
+  if (pid == 0) {
+    int rc = run_live_config_case();
+    fflush(stdout);
+    fflush(stderr);
+    _exit(rc);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
+      WEXITSTATUS(status) != 0)
+    TEST_FAIL("live settings.ini case failed");
+}
+
+static int run_live_gsettings_case(void) {
+  char cfgroot[128];
+  snprintf(cfgroot, sizeof(cfgroot), "/tmp/opencode/xw-livegs-%d",
+           (int)getpid());
+  g_mkdir_with_parents(cfgroot, 0700);
+  setenv("XDG_CONFIG_HOME", cfgroot, 1);
+  unsetenv("GTK_THEME");
+  unsetenv("DBUS_SESSION_BUS_ADDRESS");
+  setenv("GSETTINGS_BACKEND", "memory", 1);
+  GSettings *iface = g_settings_new("org.gnome.desktop.interface");
+  if (!iface)
+    return 1;
+  g_settings_set_string(iface, "color-scheme", "prefer-light");
+
+  XWError err;
+  memset(&err, 0, sizeof(err));
+  Display *dpy = xw_x11_open_display(&err);
+  if (!dpy) {
+    g_object_unref(iface);
+    return 1;
+  }
+  XWConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.target = XW_TARGET_GEOM;
+  cfg.have_geom = 1;
+  snprintf(cfg.name, sizeof(cfg.name), "webgs");
+  cfg.geom_x = 0;
+  cfg.geom_y = 0;
+  cfg.geom_w = 400;
+  cfg.geom_h = 300;
+  XWWindow *win = xw_x11_create_window(dpy, &cfg, 0, 0, 400, 300, &err);
+  if (!win) {
+    g_object_unref(iface);
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  XWBackendOpt opt;
+  memset(&opt, 0, sizeof(opt));
+  opt.type = XW_BACKEND_WEB;
+  opt.path = "tests/data/webdir";
+  XWBackend backend = *xw_web_backend_new();
+  if (backend.init(&backend, win, &opt, &err) != 0) {
+    fprintf(stderr, "web init failed: %s\n", err.msg);
+    g_object_unref(iface);
+    xw_x11_destroy_window(win);
+    XCloseDisplay(dpy);
+    return 1;
+  }
+  WebKitWebView *view = (WebKitWebView *)xw_web_view_for_tests(NULL);
+  int ok = 0;
+  if (view) {
+    webkit_web_view_load_html(
+        view,
+        "<html><body><script>"
+        "function q(){return matchMedia('(prefers-color-scheme: dark)')"
+        ".matches?'dark':'light'}"
+        "document.title='init:'+q();"
+        "matchMedia('(prefers-color-scheme: dark)').addEventListener("
+        "'change',function(){document.title='changed:'+q()});"
+        "</script></body></html>",
+        NULL);
+    if (pump_until_title(dpy, view, "init:light", 3)) {
+      g_settings_set_string(iface, "color-scheme", "prefer-dark");
+      if (pump_until_title(dpy, view, "changed:dark", 3)) {
+        g_settings_set_string(iface, "color-scheme", "prefer-light");
+        if (pump_until_title(dpy, view, "changed:light", 3))
+          ok = 1;
+      }
+    }
+    if (!ok) {
+      const char *title = webkit_web_view_get_title(view);
+      fprintf(stderr, "live gsettings: unexpected title '%s'\n",
+              title ? title : "(null)");
+    }
+  }
+  backend.destroy(&backend);
+  g_object_unref(iface);
+  xw_x11_destroy_window(win);
+  XCloseDisplay(dpy);
+  return ok ? 0 : 1;
+}
+
+static void test_web_live_gsettings_theme(void) {
+  TEST_BEGIN("web updates prefers-color-scheme on live GSettings change");
+  pid_t pid = fork();
+  if (pid < 0) {
+    TEST_FAIL("fork failed");
+    return;
+  }
+  if (pid == 0) {
+    int rc = run_live_gsettings_case();
+    fflush(stdout);
+    fflush(stderr);
+    _exit(rc);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
+      WEXITSTATUS(status) != 0)
+    TEST_FAIL("live gsettings case failed");
 }
 
 static void test_web_origin_patch_port_collision(void) {
@@ -2581,6 +2940,9 @@ int main(void) {
   TEST_SUITE("web backend (Xvfb)");
   test_web_origin_patch_port_collision();
   test_web_language_and_theme();
+  test_web_live_xsettings_theme();
+  test_web_live_settings_ini_theme();
+  test_web_live_gsettings_theme();
   test_web_no_accel_policy();
   test_web_gst_playbin3_pinned();
   test_web_paints();

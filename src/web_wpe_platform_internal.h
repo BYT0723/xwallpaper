@@ -2,6 +2,7 @@
 #define XW_WEB_WPE_PLATFORM_INTERNAL_H
 
 #include "web_wpe_platform.h"
+#include "web_wpe_settings.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -65,7 +66,6 @@ struct _XWWpeDisplay {
   uint32_t last_submitted_serial;
 };
 
-void xw_wpe_apply_system_settings(WPEDisplay *display);
 gboolean xw_wpe_egl_init(XWWpeDisplay *display);
 void xw_wpe_egl_fini(XWWpeDisplay *display);
 void xw_wpe_present_init(XWWpeDisplay *display);

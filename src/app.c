@@ -13,6 +13,7 @@
 #include "backends.h"
 #include "state.h"
 #include "web.h"
+#include "web_wpe_settings.h"
 #include "wl.h"
 #include "x11.h"
 
@@ -1069,6 +1070,8 @@ static int dispatch_key(XWWindow *win, XWBackend *b, XEvent *ev) {
 }
 
 int xw_app_handle_event(XWApp *app, XEvent *ev) {
+  if (xw_wpe_settings_handle_xevent(ev))
+    return 1;
   if (app && ev && ev->type == GenericEvent) {
     for (int i = 0; i < app->nwins; i++) {
       if (app->backends[i] && app->backends[i]->on_event &&

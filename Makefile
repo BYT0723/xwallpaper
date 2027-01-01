@@ -41,6 +41,7 @@ DAEMON_SRC := src/dmain.c src/daemon.c src/state.c src/cli.c src/proto.c \
               src/x11.c src/app.c src/image.c src/image_cache.c \
               src/video.c src/web.c src/web_wpe_platform.c \
               src/web_wpe_egl.c src/web_wpe_present.c src/web_wpe_settings.c \
+              src/web_xsettings.c \
               src/web_dir.c src/web_http.c src/web_props.c src/web_dir_scan.c \
               src/props_store.c src/wl.c src/we_audio.c src/we_pulse.c \
               src/we_pulse_policy.c \
@@ -51,7 +52,7 @@ DAEMON_OBJ := $(DAEMON_SRC:.c=.o)
 # Web wallpapers render through WPE WebKit + our own X11 WPEPlatform display.
 # The thin CLI never sees these flags or libs (check-client-libs guards that).
 WPE_PKGS := wpe-webkit-2.0 wpe-platform-2.0 egl glesv2 \
-            xcb-dri3 xcb-present xcb-sync xcb-xfixes x11-xcb xpresent
+            xcb-dri3 xcb-present xcb-sync xcb-xfixes x11-xcb xpresent xfixes
 WPE_CFLAGS := $(shell pkg-config --cflags $(WPE_PKGS))
 WPE_LIBS := $(shell pkg-config --libs $(WPE_PKGS))
 
@@ -172,6 +173,7 @@ HEADER_DEPS := src/cli.h src/backend.h src/xw_err.h src/proto.h \
   src/image_cache.h \
   src/wl.h src/daemon.h src/web_dir.h src/web_http.h src/web_props.h src/props_store.h src/web.h src/we_audio.h src/we_pulse.h src/we_pulse_policy.h src/we_media.h src/we_color.h \
   src/keybinds.h src/osd.h src/web_wpe_platform.h src/web_wpe_platform_internal.h \
+  src/web_wpe_settings.h src/web_xsettings.h \
   $(wildcard src/proto/*-client-protocol.h)
 $(CLI_OBJ) $(DAEMON_OBJ) \
   $(TEST_BIN) $(INTEG_BIN) $(WL_INTEG_BIN): $(HEADER_DEPS)
@@ -194,6 +196,9 @@ tests/test_image_cache: tests/test_image_cache.c src/image_cache.o
 
 tests/test_web_http: tests/test_web_http.c src/web_http.o
 	$(CC) $(CFLAGS) -o $@ $< src/web_http.o $(shell pkg-config --libs glib-2.0 gio-2.0)
+
+tests/test_web_xsettings: tests/test_web_xsettings.c src/web_xsettings.o
+	$(CC) $(CFLAGS) -o $@ $< src/web_xsettings.o
 
 tests/test_web_props: tests/test_web_props.c src/web_props.o
 	$(CC) $(CFLAGS) $(JSONC_CFLAGS) -o $@ $< src/web_props.o $(JSONC_LIBS)
@@ -232,8 +237,8 @@ tests/test_wl: tests/test_wl.c src/wl.c src/cli.c src/web_dir.c
 test: $(TEST_BIN)
 	@for t in $(TEST_BIN); do echo "== $$t =="; ./$$t || exit 1; done
 
-tests/integration/test_web_wpe_platform: tests/integration/test_web_wpe_platform.c src/web_wpe_platform.o src/web_wpe_egl.o src/web_wpe_present.o src/web_wpe_settings.o
-	$(CC) $(CFLAGS) $(WPE_CFLAGS) -o $@ $< src/web_wpe_platform.o src/web_wpe_egl.o src/web_wpe_present.o src/web_wpe_settings.o $(shell pkg-config --libs x11) $(WPE_LIBS) -lm
+tests/integration/test_web_wpe_platform: tests/integration/test_web_wpe_platform.c src/web_wpe_platform.o src/web_wpe_egl.o src/web_wpe_present.o src/web_wpe_settings.o src/web_xsettings.o
+	$(CC) $(CFLAGS) $(WPE_CFLAGS) -o $@ $< src/web_wpe_platform.o src/web_wpe_egl.o src/web_wpe_present.o src/web_wpe_settings.o src/web_xsettings.o $(shell pkg-config --libs x11) $(WPE_LIBS) -lm
 
 tests/integration/%: tests/integration/%.c $(filter-out src/dmain.o,$(DAEMON_OBJ))
 	$(CC) $(CFLAGS) $(WL_CFLAGS) $(PULSE_CFLAGS) $(JSONC_CFLAGS) $(WPE_CFLAGS) -o $@ $< $(filter-out src/dmain.o,$(DAEMON_OBJ)) $(LDLIBS) $(WL_LIBS) $(PULSE_LIBS) $(JSONC_LIBS) $(WPE_LIBS) -lm

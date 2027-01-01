@@ -25,6 +25,7 @@
 #include "web_http.h"
 #include "web_props.h"
 #include "web_wpe_platform.h"
+#include "web_wpe_settings.h"
 #include "x11.h"
 
 enum {
@@ -2739,6 +2740,15 @@ static void web_show_x11(WebCtx *ctx) {
   xw_wpe_display_set_visible(ctx->wpe_display, !ctx->auto_hide);
 }
 
+static void web_on_system_settings_changed(void *user_data) {
+  (void)user_data;
+  for (int i = 0; i < g_nviews; i++) {
+    WebCtx *ctx = g_views[i];
+    if (ctx && ctx->wpe_display)
+      xw_wpe_apply_system_settings(WPE_DISPLAY(ctx->wpe_display));
+  }
+}
+
 static int web_init(XWBackend *b, XWWindow *win, const XWBackendOpt *opt, XWError *err) {
   WebCtx *ctx = calloc(1, sizeof(*ctx));
   if (!ctx) {
@@ -2767,12 +2777,21 @@ static int web_init(XWBackend *b, XWWindow *win, const XWBackendOpt *opt, XWErro
     free(ctx);
     return -1;
   }
+  if (xw_wpe_settings_watch_start(win->dpy, web_on_system_settings_changed,
+                                  NULL) != 0) {
+    free(ctx->path);
+    free(ctx);
+    XW_ERROR_SET(err, 1, "web: system settings watcher failed");
+    return -1;
+  }
   if (web_create_display(ctx, err) != 0) {
+    xw_wpe_settings_watch_stop();
     free(ctx->path);
     free(ctx);
     return -1;
   }
   if (web_attach_view(ctx, err) != 0) {
+    xw_wpe_settings_watch_stop();
     g_clear_object(&ctx->wpe_display);
     free(ctx->path);
     free(ctx);
@@ -2997,6 +3016,7 @@ static void web_destroy(XWBackend *b) {
   g_clear_object(&ctx->wpe_display);
   if (ctx->http)
     xw_web_http_stop(ctx->http);
+  xw_wpe_settings_watch_stop();
   web_mig_reset(ctx);
   free(ctx->path);
   free(ctx);
